@@ -57,6 +57,8 @@ All crates must pass with zero warnings.
   `unimplemented`, `dbg_macro`, `cognitive_complexity`, `too_many_lines` and
   `indexing_slicing`. Limit functions to 60 lines as configured in
   [clippy.toml](clippy.toml). Use checked `.get(...)` or iterators.
+- Allow `missing_errors_doc` and `missing_panics_doc` workspace-wide because
+  their required Rust doc comments are banned. Keep public APIs visible.
 - Pass the privacy and tracked path checks, `cargo xtask check-no-comments`,
   `cargo test --locked --workspace`, `reuse lint` (REUSE 3.3) and
   `cargo deny check` (dependency policy and advisories).
