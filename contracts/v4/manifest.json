@@ -1,0 +1,36 @@
+{
+  "reference_commit": "6a910d86b9a132b16c87ea6832ad3c3f5ff38362",
+  "client_http_version": 1,
+  "host_http_version": 1,
+  "worker_protocol": 4,
+  "served_worker_protocols": [
+    4
+  ],
+  "runner_jsonl_version": 1,
+  "expected_blender_version": "5.3.1",
+  "inline_picture_bytes_max": 614400,
+  "frame_parts_header": "X-Brender-Frame-Parts",
+  "api_socket": "/run/brender/api.sock",
+  "mcp_tool_names": [
+    "pool_info",
+    "start_session",
+    "execute_blender_code",
+    "session_status",
+    "save_session",
+    "stop_session"
+  ],
+  "mcp_compact_schema_chars": 4075,
+  "runner_files": {
+    "runtime/blender/brender_runner/__init__.py": "bfaf73097c24dba4a30e1e67388fa4531bc68f22c86d5a5c7a4798223fd72084",
+    "runtime/blender/brender_runner/__main__.py": "83d6a93182aac5c41e0336143be38e6293ae1993efd10b8e4944cb6eb5b1948d",
+    "runtime/blender/brender_runner/capture.py": "1d2cb2b5fc3a3e5b81dc66891dd4b83a25ee2b537364128a75667755a87c796a",
+    "runtime/blender/brender_runner/channel.py": "7f54bce037bd0f83aff01efb3f73ff307ba37ffb6d3eeadb97028dba9d54982e",
+    "runtime/blender/brender_runner/devices.py": "46e9d5536f7d5fd4326c044dcc03268443672b52b2c27a07a12c2b55d6f40869",
+    "runtime/blender/brender_runner/frames.py": "e0df7e7cfb8289d6a61bf8348da51c03f736037bd4c2708893b5e2a7d4a9da7b",
+    "runtime/blender/brender_runner/live.py": "69c909c156a1eb78c64869dbfb87c3009d4344636237032994e10008f760a4b6",
+    "runtime/blender/brender_runner/loop.py": "48f85479aa2a9d821362052338bd587d14513dbbc459889ae989891877b76bef",
+    "runtime/blender/brender_runner/scene.py": "f96b1781ccf2cbe39afb3f3ab59d34f9e99a1e8c97c34c38337cde754bd94cb1",
+    "runtime/blender/brender_runner/warm_metal.py": "a78646c29677fc686492b90d38f15b4f573a9b465d951b30a6dc2546539a8aed",
+    "runtime/blender/start.py": "8c21f3f7a348cea858d4b02ba1df8bcef1ed18a146be2d1447d5de8d717ec087"
+  }
+}

@@ -1,0 +1,600 @@
+{
+  "positive": [
+    {
+      "name": "register",
+      "model": "RegisterRequest",
+      "body": {
+        "protocol": 4,
+        "worker_secret": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "uptime_ms": 320
+      }
+    },
+    {
+      "name": "batch_work",
+      "model": "RegisterAnswer",
+      "body": {
+        "time_limit_seconds": 900,
+        "heartbeat_seconds": 10,
+        "api_unreachable_seconds": 60,
+        "renders_on": "metal",
+        "allow_scripts": false,
+        "scene": {
+          "url": "https://download.invalid/scene",
+          "size": 8192,
+          "md5": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "scene_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "work": {
+          "type": "render",
+          "job_id": "job-jjjjjjjjjjjjjjjjjjjj",
+          "render": {
+            "width": 1280,
+            "height": 720,
+            "samples": 16,
+            "format": "png"
+          },
+          "frame_timeout_seconds": 120
+        }
+      }
+    },
+    {
+      "name": "session_work",
+      "model": "RegisterAnswer",
+      "body": {
+        "time_limit_seconds": 900,
+        "heartbeat_seconds": 10,
+        "api_unreachable_seconds": 60,
+        "renders_on": "metal",
+        "allow_scripts": false,
+        "scene": {
+          "url": "https://download.invalid/scene",
+          "size": 8192,
+          "md5": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "scene_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "work": {
+          "type": "session",
+          "session_id": "ses-ssssssssssssssssssss",
+          "generation": 1,
+          "idle_seconds": 60
+        }
+      }
+    },
+    {
+      "name": "rendering",
+      "model": "HeartbeatRequest",
+      "body": {
+        "phases": {
+          "starting_ms": 95,
+          "loading_ms": 200,
+          "rendering_ms": 100
+        },
+        "lease": {
+          "chunk_index": 0,
+          "epoch": 1
+        },
+        "current_frame": 1
+      }
+    },
+    {
+      "name": "idle",
+      "model": "HeartbeatRequest",
+      "body": {
+        "phases": {
+          "idle_ms": 70
+        }
+      }
+    },
+    {
+      "name": "first_claim",
+      "model": "ClaimRequest",
+      "body": {
+        "claim_id": "claim-1"
+      }
+    },
+    {
+      "name": "release_and_claim",
+      "model": "ClaimRequest",
+      "body": {
+        "claim_id": "claim-2",
+        "previous": {
+          "chunk_index": 0,
+          "epoch": 1
+        }
+      }
+    },
+    {
+      "name": "assigned_chunk",
+      "model": "ClaimAnswer",
+      "body": {
+        "chunk": {
+          "chunk_index": 0,
+          "epoch": 1,
+          "frames": [
+            1,
+            5
+          ]
+        },
+        "future_field": true
+      }
+    },
+    {
+      "name": "no_more_work",
+      "model": "ClaimAnswer",
+      "body": {
+        "end": "no_work"
+      }
+    },
+    {
+      "name": "upload_frame",
+      "model": "FrameUploadRequest",
+      "body": {
+        "chunk_index": 0,
+        "epoch": 1,
+        "frame": 1,
+        "attempt_id": "try-1",
+        "size": 68,
+        "md5": "e44e7ecfec99356632c13cd3eaa3e250"
+      }
+    },
+    {
+      "name": "commit_frame",
+      "model": "FrameCommitRequest",
+      "body": {
+        "chunk_index": 0,
+        "epoch": 1,
+        "frame": 1,
+        "attempt_id": "try-1",
+        "size": 68,
+        "md5": "e44e7ecfec99356632c13cd3eaa3e250",
+        "render_ms": 900,
+        "next_frame": 5
+      }
+    },
+    {
+      "name": "frame_parts_header",
+      "model": "FramePartsIn",
+      "body": {
+        "prepare_ms": 100,
+        "sampling_ms": 700,
+        "save_ms": 100,
+        "upload_ms": null
+      }
+    },
+    {
+      "name": "failed_frame",
+      "model": "FrameFailureRequest",
+      "body": {
+        "chunk_index": 0,
+        "epoch": 1,
+        "frame": 1,
+        "attempt_id": "try-1",
+        "error": "Render interrupted"
+      }
+    },
+    {
+      "name": "retry_allowed",
+      "model": "FrameFailureAnswer",
+      "body": {
+        "may_try_again": true
+      }
+    },
+    {
+      "name": "scene_failure",
+      "model": "EndRequest",
+      "body": {
+        "reason": "scene_failed",
+        "report": {
+          "failure": {
+            "reason": "scene_unreadable",
+            "message": "Cannot open scene"
+          }
+        }
+      }
+    },
+    {
+      "name": "no_work",
+      "model": "EndRequest",
+      "body": {
+        "reason": "no_work",
+        "report": {
+          "phases": {
+            "starting_ms": 95,
+            "loading_ms": 200,
+            "rendering_ms": 100
+          }
+        }
+      }
+    },
+    {
+      "name": "poll_limit",
+      "model": "NextCommandRequest",
+      "body": {
+        "generation": 1,
+        "wait_seconds": 25
+      }
+    },
+    {
+      "name": "coerced_wait",
+      "model": "NextCommandRequest",
+      "body": {
+        "generation": 1,
+        "wait_seconds": "4"
+      },
+      "normalized": {
+        "wait_seconds": 4
+      }
+    },
+    {
+      "name": "command",
+      "model": "NextCommandAnswer",
+      "body": {
+        "command": {
+          "command_id": "preview-2",
+          "sequence": 2,
+          "kind": "run",
+          "preview": {
+            "frames": [
+              1
+            ],
+            "render": {
+              "width": 512,
+              "height": 288,
+              "samples": 4,
+              "format": "jpeg"
+            }
+          },
+          "timeout_seconds": 60
+        }
+      }
+    },
+    {
+      "name": "poll_again",
+      "model": "NextCommandAnswer",
+      "body": {}
+    },
+    {
+      "name": "stop_session",
+      "model": "NextCommandAnswer",
+      "body": {
+        "stop": true
+      }
+    },
+    {
+      "name": "upload_picture",
+      "model": "PictureUploadRequest",
+      "body": {
+        "generation": 1,
+        "command_id": "preview-2",
+        "name": "frame-1.png",
+        "size": 68,
+        "md5": "e44e7ecfec99356632c13cd3eaa3e250"
+      }
+    },
+    {
+      "name": "picture_target",
+      "model": "PictureUploadAnswer",
+      "body": {
+        "key": "pictures/frame-1.png",
+        "upload": {
+          "url": "https://upload.invalid/object",
+          "headers": {
+            "X-Upload-Tag": "fixture-header-value"
+          }
+        }
+      }
+    },
+    {
+      "name": "uploaded",
+      "model": "PictureIn",
+      "body": {
+        "name": "frame-1.png",
+        "key": "pictures/frame-1.png"
+      }
+    },
+    {
+      "name": "inline",
+      "model": "PictureIn",
+      "body": {
+        "name": "frame-1.png",
+        "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        "md5": "e44e7ecfec99356632c13cd3eaa3e250"
+      }
+    },
+    {
+      "name": "finish_preview",
+      "model": "FinishCommandRequest",
+      "body": {
+        "generation": 1,
+        "command_id": "preview-2",
+        "succeeded": true,
+        "result": {
+          "output": "done",
+          "pictures": [
+            {
+              "name": "frame-1.png",
+              "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+              "md5": "e44e7ecfec99356632c13cd3eaa3e250"
+            }
+          ],
+          "run_ms": 820
+        }
+      }
+    },
+    {
+      "name": "crashed_during_command",
+      "model": "InterruptRequest",
+      "body": {
+        "generation": 1,
+        "command_id": "preview-2",
+        "result": {
+          "error": "Blender exited"
+        }
+      }
+    },
+    {
+      "name": "upload_save",
+      "model": "SaveUploadRequest",
+      "body": {
+        "generation": 1,
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "size": 8192,
+        "md5": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    },
+    {
+      "name": "save_target",
+      "model": "SaveUploadAnswer",
+      "body": {
+        "upload": {
+          "url": "https://upload.invalid/object",
+          "headers": {
+            "X-Upload-Tag": "fixture-header-value"
+          }
+        }
+      }
+    },
+    {
+      "name": "already_stored",
+      "model": "SaveUploadAnswer",
+      "body": {
+        "upload": null
+      }
+    },
+    {
+      "name": "commit_save",
+      "model": "SaveCommitRequest",
+      "body": {
+        "generation": 1,
+        "save_id": "save-3",
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "last_sequence": 3
+      }
+    }
+  ],
+  "negative": [
+    {
+      "name": "unknown_work_type",
+      "model": "RegisterAnswer",
+      "body": {
+        "time_limit_seconds": 900,
+        "heartbeat_seconds": 10,
+        "api_unreachable_seconds": 60,
+        "renders_on": "metal",
+        "allow_scripts": false,
+        "scene": {
+          "url": "https://download.invalid/scene",
+          "size": 8192,
+          "md5": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "scene_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "work": {
+          "type": "other"
+        }
+      },
+      "error": "union_tag_invalid",
+      "loc": [
+        "work"
+      ]
+    },
+    {
+      "name": "frame_without_lease",
+      "model": "HeartbeatRequest",
+      "body": {
+        "phases": {},
+        "current_frame": 1
+      },
+      "error": "value_error",
+      "loc": []
+    },
+    {
+      "name": "zero_epoch",
+      "model": "HeartbeatRequest",
+      "body": {
+        "phases": {},
+        "lease": {
+          "chunk_index": 0,
+          "epoch": 0
+        }
+      },
+      "error": "greater_than",
+      "loc": [
+        "lease",
+        "epoch"
+      ]
+    },
+    {
+      "name": "chunk_and_end",
+      "model": "ClaimAnswer",
+      "body": {
+        "chunk": {
+          "chunk_index": 0,
+          "epoch": 1,
+          "frames": [
+            1,
+            5
+          ]
+        },
+        "end": "no_work"
+      },
+      "error": "value_error",
+      "loc": []
+    },
+    {
+      "name": "neither_chunk_nor_end",
+      "model": "ClaimAnswer",
+      "body": {},
+      "error": "value_error",
+      "loc": []
+    },
+    {
+      "name": "parts_belong_in_header",
+      "model": "FrameCommitRequest",
+      "body": {
+        "chunk_index": 0,
+        "epoch": 1,
+        "frame": 1,
+        "attempt_id": "try-1",
+        "size": 68,
+        "md5": "e44e7ecfec99356632c13cd3eaa3e250",
+        "render_ms": 900,
+        "parts": {}
+      },
+      "error": "extra_forbidden",
+      "loc": [
+        "parts"
+      ]
+    },
+    {
+      "name": "missing_failure",
+      "model": "EndRequest",
+      "body": {
+        "reason": "scene_failed",
+        "report": {}
+      },
+      "error": "value_error",
+      "loc": []
+    },
+    {
+      "name": "unexpected_failure",
+      "model": "EndRequest",
+      "body": {
+        "reason": "no_work",
+        "report": {
+          "failure": {
+            "reason": "scene_unreadable",
+            "message": "Cannot open scene"
+          }
+        }
+      },
+      "error": "value_error",
+      "loc": []
+    },
+    {
+      "name": "wait_over_limit",
+      "model": "NextCommandRequest",
+      "body": {
+        "generation": 1,
+        "wait_seconds": 26
+      },
+      "error": "less_than_equal",
+      "loc": [
+        "wait_seconds"
+      ]
+    },
+    {
+      "name": "negative_wait",
+      "model": "NextCommandRequest",
+      "body": {
+        "generation": 1,
+        "wait_seconds": -1
+      },
+      "error": "greater_than_equal",
+      "loc": [
+        "wait_seconds"
+      ]
+    },
+    {
+      "name": "string_generation",
+      "model": "NextCommandRequest",
+      "body": {
+        "generation": "4"
+      },
+      "error": "int_type",
+      "loc": [
+        "generation"
+      ]
+    },
+    {
+      "name": "uploaded_and_inline",
+      "model": "PictureIn",
+      "body": {
+        "name": "frame-1.png",
+        "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        "md5": "e44e7ecfec99356632c13cd3eaa3e250",
+        "key": "pictures/frame-1.png"
+      },
+      "error": "value_error",
+      "loc": []
+    },
+    {
+      "name": "data_without_md5",
+      "model": "PictureIn",
+      "body": {
+        "name": "frame-1.png",
+        "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+      },
+      "error": "value_error",
+      "loc": []
+    },
+    {
+      "name": "no_source",
+      "model": "PictureIn",
+      "body": {
+        "name": "frame-1.png"
+      },
+      "error": "value_error",
+      "loc": []
+    },
+    {
+      "name": "path_traversal",
+      "model": "PictureIn",
+      "body": {
+        "name": "../frame.png",
+        "key": "pictures/frame-1.png"
+      },
+      "error": "string_pattern_mismatch",
+      "loc": [
+        "name"
+      ]
+    },
+    {
+      "name": "dot_prefix",
+      "model": "PictureIn",
+      "body": {
+        "name": ".frame.png",
+        "key": "pictures/frame-1.png"
+      },
+      "error": "string_pattern_mismatch",
+      "loc": [
+        "name"
+      ]
+    },
+    {
+      "name": "missing_upload",
+      "model": "SaveUploadAnswer",
+      "body": {},
+      "error": "missing",
+      "loc": [
+        "upload"
+      ]
+    }
+  ],
+  "secret_fields": [
+    "RegisterRequest.worker_secret",
+    "SignedUpload.url",
+    "SignedUpload.headers",
+    "Download.url",
+    "PictureIn.data"
+  ]
+}

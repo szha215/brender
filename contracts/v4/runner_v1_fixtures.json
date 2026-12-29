@@ -1,0 +1,473 @@
+{
+  "positive": [
+    {
+      "name": "ready",
+      "event": {
+        "event": "ready",
+        "protocol": 1,
+        "blender_version": "5.3.1"
+      }
+    },
+    {
+      "name": "open",
+      "request": {
+        "id": 1,
+        "protocol": 1,
+        "scene": "/work/scene.blend",
+        "blender_version": "5.3.1",
+        "device": "METAL",
+        "allow_scripts": false,
+        "op": "open",
+        "resolution": [
+          512,
+          288
+        ],
+        "samples": 4,
+        "camera": null,
+        "format": "PNG"
+      },
+      "answer": {
+        "id": 1,
+        "ok": true,
+        "result": {
+          "used": {
+            "resolution": [
+              512,
+              288
+            ],
+            "samples": 4,
+            "camera": "Camera",
+            "format": "PNG",
+            "blender_version": "5.3.1",
+            "engine": "CYCLES",
+            "device": "METAL",
+            "device_names": [
+              "GPU"
+            ],
+            "test_only_cpu": false,
+            "color_mode": "RGBA",
+            "color_depth": "8"
+          }
+        }
+      }
+    },
+    {
+      "name": "render_frame",
+      "request": {
+        "id": 2,
+        "op": "render_frame",
+        "frame": 1,
+        "output": "/work/frame.png"
+      },
+      "answer": {
+        "id": 2,
+        "ok": true,
+        "result": {
+          "frame": 1,
+          "seconds": 0.9,
+          "bytes": 8124,
+          "used": {
+            "resolution": [
+              512,
+              288
+            ],
+            "samples": 4,
+            "camera": "Camera",
+            "format": "PNG",
+            "blender_version": "5.3.1",
+            "engine": "CYCLES",
+            "device": "METAL",
+            "device_names": [
+              "GPU"
+            ],
+            "test_only_cpu": false,
+            "color_mode": "RGBA",
+            "color_depth": "8"
+          },
+          "parts": {
+            "prepare_ms": 100,
+            "sampling_ms": 700,
+            "save_ms": 100
+          }
+        }
+      }
+    },
+    {
+      "name": "open_live",
+      "request": {
+        "id": 1,
+        "protocol": 1,
+        "scene": "/work/scene.blend",
+        "blender_version": "5.3.1",
+        "device": "METAL",
+        "allow_scripts": false,
+        "op": "open_live"
+      },
+      "answer": {
+        "id": 1,
+        "ok": true,
+        "result": {}
+      }
+    },
+    {
+      "name": "run_code",
+      "request": {
+        "id": 2,
+        "op": "run_code",
+        "code": "print(42)"
+      },
+      "answer": {
+        "id": 2,
+        "ok": true,
+        "result": {
+          "output": "42\n"
+        }
+      }
+    },
+    {
+      "name": "render_preview",
+      "request": {
+        "resolution": [
+          512,
+          288
+        ],
+        "samples": 4,
+        "camera": null,
+        "format": "JPEG",
+        "id": 3,
+        "op": "render_preview",
+        "frame": 1,
+        "output": "/work/preview.jpeg"
+      },
+      "answer": {
+        "id": 3,
+        "ok": true,
+        "result": {
+          "frame": 1,
+          "seconds": 0.9,
+          "bytes": 8124,
+          "used": {
+            "resolution": [
+              512,
+              288
+            ],
+            "samples": 4,
+            "camera": "Camera",
+            "format": "JPEG",
+            "blender_version": "5.3.1",
+            "engine": "CYCLES",
+            "device": "METAL",
+            "device_names": [
+              "GPU"
+            ],
+            "test_only_cpu": false,
+            "color_mode": "RGB",
+            "color_depth": "8"
+          },
+          "parts": {
+            "prepare_ms": 100,
+            "sampling_ms": 700,
+            "save_ms": 100
+          }
+        }
+      }
+    },
+    {
+      "name": "save",
+      "request": {
+        "id": 4,
+        "op": "save",
+        "output": "/work/copy.blend"
+      },
+      "answer": {
+        "id": 4,
+        "ok": true,
+        "result": {
+          "bytes": 8192,
+          "not_packed": [],
+          "count": 0
+        }
+      }
+    },
+    {
+      "name": "quit",
+      "request": {
+        "id": 5,
+        "op": "quit"
+      },
+      "answer": {
+        "id": 5,
+        "ok": true,
+        "result": {}
+      }
+    },
+    {
+      "name": "code_failure",
+      "request": {
+        "id": 2,
+        "op": "run_code",
+        "code": "print(42)"
+      },
+      "answer": {
+        "id": 2,
+        "ok": false,
+        "error": {
+          "code": "code_failed",
+          "message": "Code failed",
+          "details": {
+            "output": "",
+            "traceback": "ValueError"
+          }
+        }
+      }
+    },
+    {
+      "name": "error_code_limit",
+      "request": {
+        "id": 2,
+        "op": "run_code",
+        "code": "print(42)"
+      },
+      "answer": {
+        "id": 2,
+        "ok": false,
+        "error": {
+          "code": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "message": "Runner error",
+          "details": {}
+        }
+      }
+    },
+    {
+      "name": "line_limit",
+      "request": {
+        "id": 2,
+        "op": "run_code",
+        "code": "print(42)"
+      },
+      "answer": {
+        "id": 2,
+        "ok": true,
+        "result": {
+          "output": "42\n"
+        }
+      },
+      "line_bytes": 1048576
+    }
+  ],
+  "negative": [
+    {
+      "name": "bad_code_characters",
+      "request": {
+        "id": 2,
+        "op": "run_code",
+        "code": "print(42)"
+      },
+      "answer": {
+        "id": 2,
+        "ok": false,
+        "error": {
+          "code": "Bad-1",
+          "message": "Invalid code",
+          "details": {}
+        }
+      },
+      "error": "BlenderCrashed"
+    },
+    {
+      "name": "code_too_long",
+      "request": {
+        "id": 2,
+        "op": "run_code",
+        "code": "print(42)"
+      },
+      "answer": {
+        "id": 2,
+        "ok": false,
+        "error": {
+          "code": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "message": "Long code",
+          "details": {}
+        }
+      },
+      "error": "BlenderCrashed"
+    },
+    {
+      "name": "wrong_id",
+      "request": {
+        "id": 2,
+        "op": "run_code",
+        "code": "print(42)"
+      },
+      "answer": {
+        "id": 3,
+        "ok": true,
+        "result": {
+          "output": "42\n"
+        }
+      },
+      "error": "BlenderCrashed"
+    },
+    {
+      "name": "line_over_limit",
+      "request": {
+        "id": 2,
+        "op": "run_code",
+        "code": "print(42)"
+      },
+      "answer": {
+        "id": 2,
+        "ok": true,
+        "result": {
+          "output": "42\n"
+        }
+      },
+      "line_bytes": 1048577,
+      "error": "BlenderCrashed"
+    },
+    {
+      "name": "invalid_used_resolution",
+      "request": {
+        "id": 1,
+        "protocol": 1,
+        "scene": "/work/scene.blend",
+        "blender_version": "5.3.1",
+        "device": "METAL",
+        "allow_scripts": false,
+        "op": "open",
+        "resolution": [
+          512,
+          288
+        ],
+        "samples": 4,
+        "camera": null,
+        "format": "PNG"
+      },
+      "answer": {
+        "id": 1,
+        "ok": true,
+        "result": {
+          "used": {
+            "resolution": [
+              512,
+              "288"
+            ],
+            "samples": 4,
+            "camera": "Camera",
+            "format": "PNG",
+            "blender_version": "5.3.1",
+            "engine": "CYCLES",
+            "device": "METAL",
+            "device_names": [
+              "GPU"
+            ],
+            "test_only_cpu": false,
+            "color_mode": "RGBA",
+            "color_depth": "8"
+          }
+        }
+      },
+      "error": "BlenderCrashed"
+    },
+    {
+      "name": "wrong_protocol",
+      "event": {
+        "event": "ready",
+        "protocol": 2,
+        "blender_version": "5.3.1"
+      },
+      "error": "BlenderCrashed"
+    },
+    {
+      "name": "render_frame_cpu_fallback",
+      "request": {
+        "id": 2,
+        "op": "render_frame",
+        "frame": 1,
+        "output": "/work/frame.png"
+      },
+      "answer": {
+        "id": 2,
+        "ok": true,
+        "result": {
+          "frame": 1,
+          "seconds": 0.9,
+          "bytes": 8124,
+          "used": {
+            "resolution": [
+              512,
+              288
+            ],
+            "samples": 4,
+            "camera": "Camera",
+            "format": "PNG",
+            "blender_version": "5.3.1",
+            "engine": "CYCLES",
+            "device": "CPU",
+            "device_names": [
+              "GPU"
+            ],
+            "test_only_cpu": false,
+            "color_mode": "RGBA",
+            "color_depth": "8"
+          },
+          "parts": {
+            "prepare_ms": 100,
+            "sampling_ms": 700,
+            "save_ms": 100
+          }
+        }
+      },
+      "error": "SceneFailed(gpu_inactive)"
+    },
+    {
+      "name": "render_preview_cpu_fallback",
+      "request": {
+        "resolution": [
+          512,
+          288
+        ],
+        "samples": 4,
+        "camera": null,
+        "format": "JPEG",
+        "id": 3,
+        "op": "render_preview",
+        "frame": 1,
+        "output": "/work/preview.jpeg"
+      },
+      "answer": {
+        "id": 3,
+        "ok": true,
+        "result": {
+          "frame": 1,
+          "seconds": 0.9,
+          "bytes": 8124,
+          "used": {
+            "resolution": [
+              512,
+              288
+            ],
+            "samples": 4,
+            "camera": "Camera",
+            "format": "JPEG",
+            "blender_version": "5.3.1",
+            "engine": "CYCLES",
+            "device": "METAL",
+            "device_names": [
+              "GPU"
+            ],
+            "test_only_cpu": true,
+            "color_mode": "RGB",
+            "color_depth": "8"
+          },
+          "parts": {
+            "prepare_ms": 100,
+            "sampling_ms": 700,
+            "save_ms": 100
+          }
+        }
+      },
+      "error": "CommandFailed"
+    }
+  ]
+}

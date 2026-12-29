@@ -1,0 +1,12 @@
+/target/
+/local/
+*.local.toml
+*.key
+*.pem
+*.tfvars
+.env
+.env.*
+.DS_Store
+**/*.rs.bk
+*.swp
+*.swo

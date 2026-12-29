@@ -1,0 +1,883 @@
+{
+  "positive": [
+    {
+      "name": "scene_upload",
+      "model": "SceneAnswer",
+      "body": {
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "state": "uploading",
+        "upload": {
+          "url": "https://upload.invalid/scene",
+          "headers": {
+            "X-Upload-Tag": "fixture-scene-header"
+          }
+        }
+      }
+    },
+    {
+      "name": "scene_download",
+      "model": "SceneAnswer",
+      "body": {
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "state": "ready",
+        "download": {
+          "url": "https://download.invalid/scene",
+          "size": 8192,
+          "md5": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+      }
+    },
+    {
+      "name": "admin_key",
+      "model": "KeyRequest",
+      "body": {
+        "admin": true
+      }
+    },
+    {
+      "name": "view_key",
+      "model": "KeyRequest",
+      "body": {
+        "view": true
+      }
+    },
+    {
+      "name": "host_key",
+      "model": "KeyRequest",
+      "body": {
+        "host_pool": "studio"
+      }
+    },
+    {
+      "name": "project_key",
+      "model": "KeyRequest",
+      "body": {
+        "project_id": "example",
+        "scopes": [
+          "render",
+          "session"
+        ]
+      }
+    },
+    {
+      "name": "new_key",
+      "model": "NewKeyAnswer",
+      "body": {
+        "key_id": "aaaaaaaaaaaa",
+        "created_at": "2026-01-01T00:00:00Z",
+        "key": "fixture-issued-key",
+        "project_id": "example",
+        "scopes": [
+          "render",
+          "session"
+        ]
+      }
+    },
+    {
+      "name": "explicit_pool",
+      "model": "JobRequest",
+      "body": {
+        "scene_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "frames": [
+          1,
+          5
+        ],
+        "pool": "studio",
+        "render": {
+          "width": 1280,
+          "height": 720,
+          "samples": 16,
+          "format": "png"
+        }
+      }
+    },
+    {
+      "name": "auto_route",
+      "model": "JobRequest",
+      "body": {
+        "scene_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "frames": [
+          1,
+          5
+        ]
+      }
+    },
+    {
+      "name": "placement_filters",
+      "model": "JobRequest",
+      "body": {
+        "scene_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "frames": [
+          1,
+          5
+        ],
+        "provider": "gcp",
+        "region": "us-central1",
+        "gpu": "l4"
+      },
+      "normalized": {
+        "gpu": "nvidia-l4"
+      }
+    },
+    {
+      "name": "render_limits",
+      "model": "JobRequest",
+      "body": {
+        "scene_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "frames": [
+          1,
+          5
+        ],
+        "render": {
+          "width": 16,
+          "height": 16384,
+          "samples": 65536
+        }
+      }
+    },
+    {
+      "name": "keep_parent",
+      "model": "RetryRequest",
+      "body": {}
+    },
+    {
+      "name": "override_pool",
+      "model": "RetryRequest",
+      "body": {
+        "pool": "spare"
+      }
+    },
+    {
+      "name": "retry_auto",
+      "model": "RetryRequest",
+      "body": {
+        "auto": true
+      }
+    },
+    {
+      "name": "retry_filters",
+      "model": "RetryRequest",
+      "body": {
+        "provider": "local",
+        "gpu": "metal"
+      }
+    },
+    {
+      "name": "create_session",
+      "model": "SessionRequest",
+      "body": {
+        "pool": "studio",
+        "scene_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "minutes": 15
+      }
+    },
+    {
+      "name": "run_code",
+      "model": "CommandRequest",
+      "body": {
+        "command_id": "run-1",
+        "generation": 1,
+        "kind": "run",
+        "code": "print(42)"
+      }
+    },
+    {
+      "name": "run_preview",
+      "model": "CommandRequest",
+      "body": {
+        "command_id": "preview-2",
+        "generation": 1,
+        "kind": "run",
+        "preview": {
+          "frames": [
+            1
+          ],
+          "render": {
+            "width": 512,
+            "height": 288,
+            "samples": 4,
+            "format": "jpeg"
+          }
+        }
+      }
+    },
+    {
+      "name": "run_code_and_preview",
+      "model": "CommandRequest",
+      "body": {
+        "command_id": "execute-1",
+        "generation": 1,
+        "kind": "run",
+        "preview": {
+          "frames": [
+            1
+          ],
+          "render": {
+            "width": 512,
+            "height": 288,
+            "samples": 4,
+            "format": "jpeg"
+          }
+        },
+        "code": "print(42)"
+      }
+    },
+    {
+      "name": "inline_picture",
+      "model": "CommandAnswer",
+      "body": {
+        "command_id": "run-1",
+        "sequence": 1,
+        "generation": 1,
+        "kind": "run",
+        "state": "done",
+        "pictures": [
+          {
+            "name": "frame-1.png",
+            "download": {
+              "url": "https://address-left-out.invalid/",
+              "md5": "e44e7ecfec99356632c13cd3eaa3e250",
+              "size": 68
+            },
+            "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+          }
+        ],
+        "submitted_at": "2026-01-01T00:00:00Z",
+        "cursor": "cursor-1"
+      }
+    },
+    {
+      "name": "save",
+      "model": "CommandRequest",
+      "body": {
+        "command_id": "save-3",
+        "generation": 1,
+        "kind": "save"
+      }
+    },
+    {
+      "name": "long_poll_limit",
+      "model": "WaitSeconds",
+      "body": 25
+    },
+    {
+      "name": "all_statuses",
+      "model": "PoolsAnswer",
+      "body": {
+        "paused": false,
+        "pools": [
+          {
+            "pool": "ready",
+            "provider": "local",
+            "backend": "metal",
+            "region": "local",
+            "gpu": "metal",
+            "cpu": 8,
+            "memory_gib": 16,
+            "enabled": true,
+            "image_ready": true,
+            "price_nano_usd_per_second": 0,
+            "max_workers": 1,
+            "status": "ready"
+          },
+          {
+            "pool": "busy",
+            "provider": "local",
+            "backend": "metal",
+            "region": "local",
+            "gpu": "metal",
+            "cpu": 8,
+            "memory_gib": 16,
+            "enabled": true,
+            "image_ready": true,
+            "price_nano_usd_per_second": 0,
+            "max_workers": 1,
+            "status": "busy"
+          },
+          {
+            "pool": "full",
+            "provider": "local",
+            "backend": "metal",
+            "region": "local",
+            "gpu": "metal",
+            "cpu": 8,
+            "memory_gib": 16,
+            "enabled": true,
+            "image_ready": true,
+            "price_nano_usd_per_second": 0,
+            "max_workers": 1,
+            "status": "full"
+          },
+          {
+            "pool": "offline",
+            "provider": "local",
+            "backend": "metal",
+            "region": "local",
+            "gpu": "metal",
+            "cpu": 8,
+            "memory_gib": 16,
+            "enabled": true,
+            "image_ready": true,
+            "price_nano_usd_per_second": 0,
+            "max_workers": 1,
+            "status": "offline"
+          },
+          {
+            "pool": "paused",
+            "provider": "local",
+            "backend": "metal",
+            "region": "local",
+            "gpu": "metal",
+            "cpu": 8,
+            "memory_gib": 16,
+            "enabled": true,
+            "image_ready": true,
+            "price_nano_usd_per_second": 0,
+            "max_workers": 1,
+            "status": "paused"
+          },
+          {
+            "pool": "cloud",
+            "provider": "aws",
+            "backend": "ec2",
+            "region": "us-east-1",
+            "gpu": "nvidia-l4",
+            "cpu": 4,
+            "memory_gib": 16,
+            "enabled": true,
+            "image_ready": true,
+            "price_nano_usd_per_second": 200000,
+            "max_workers": 2,
+            "status": "vcpu_blocked"
+          },
+          {
+            "pool": "backoff",
+            "provider": "local",
+            "backend": "metal",
+            "region": "local",
+            "gpu": "metal",
+            "cpu": 8,
+            "memory_gib": 16,
+            "enabled": true,
+            "image_ready": true,
+            "price_nano_usd_per_second": 0,
+            "max_workers": 1,
+            "status": "backoff"
+          },
+          {
+            "pool": "no-image",
+            "provider": "local",
+            "backend": "metal",
+            "region": "local",
+            "gpu": "metal",
+            "cpu": 8,
+            "memory_gib": 16,
+            "enabled": true,
+            "image_ready": false,
+            "price_nano_usd_per_second": 0,
+            "max_workers": 1,
+            "status": "no_image"
+          },
+          {
+            "pool": "disabled",
+            "provider": "local",
+            "backend": "metal",
+            "region": "local",
+            "gpu": "metal",
+            "cpu": 8,
+            "memory_gib": 16,
+            "enabled": false,
+            "image_ready": true,
+            "price_nano_usd_per_second": 0,
+            "max_workers": 1,
+            "status": "disabled"
+          }
+        ],
+        "future_field": true
+      }
+    },
+    {
+      "name": "error_would_end_work",
+      "model": "ErrorAnswer",
+      "body": {
+        "code": "would_end_work",
+        "message": "Active work",
+        "work": 2
+      }
+    },
+    {
+      "name": "error_daily_limit",
+      "model": "ErrorAnswer",
+      "body": {
+        "code": "daily_limit",
+        "message": "Daily limit reached",
+        "possible_seconds": 5
+      }
+    },
+    {
+      "name": "error_limit_too_small",
+      "model": "ErrorAnswer",
+      "body": {
+        "code": "limit_too_small",
+        "message": "Minimum reservation exceeds the limit",
+        "possible_seconds": 0,
+        "needed_nano_usd": 1200
+      }
+    },
+    {
+      "name": "error_future_code",
+      "model": "ErrorAnswer",
+      "body": {
+        "code": "future_code",
+        "message": "New error"
+      }
+    }
+  ],
+  "negative": [
+    {
+      "name": "jpeg_batch",
+      "model": "JobRequest",
+      "body": {
+        "scene_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "frames": [
+          1,
+          5
+        ],
+        "render": {
+          "format": "jpeg"
+        }
+      },
+      "error": "value_error",
+      "loc": []
+    },
+    {
+      "name": "width_without_height",
+      "model": "RenderSettingsIn",
+      "body": {
+        "width": 512
+      },
+      "error": "value_error",
+      "loc": []
+    },
+    {
+      "name": "save_with_preview",
+      "model": "CommandRequest",
+      "body": {
+        "command_id": "preview-2",
+        "generation": 1,
+        "kind": "save",
+        "preview": {
+          "frames": [
+            1
+          ],
+          "render": {
+            "width": 512,
+            "height": 288,
+            "samples": 4,
+            "format": "jpeg"
+          }
+        }
+      },
+      "error": "value_error",
+      "loc": []
+    },
+    {
+      "name": "admin_and_view",
+      "model": "KeyRequest",
+      "body": {
+        "admin": true,
+        "view": true
+      },
+      "error": "value_error",
+      "loc": []
+    },
+    {
+      "name": "admin_and_host",
+      "model": "KeyRequest",
+      "body": {
+        "admin": true,
+        "host_pool": "studio"
+      },
+      "error": "value_error",
+      "loc": []
+    },
+    {
+      "name": "admin_and_project",
+      "model": "KeyRequest",
+      "body": {
+        "admin": true,
+        "project_id": "example",
+        "scopes": [
+          "render",
+          "session"
+        ]
+      },
+      "error": "value_error",
+      "loc": []
+    },
+    {
+      "name": "view_and_host",
+      "model": "KeyRequest",
+      "body": {
+        "view": true,
+        "host_pool": "studio"
+      },
+      "error": "value_error",
+      "loc": []
+    },
+    {
+      "name": "view_and_project",
+      "model": "KeyRequest",
+      "body": {
+        "view": true,
+        "project_id": "example",
+        "scopes": [
+          "render",
+          "session"
+        ]
+      },
+      "error": "value_error",
+      "loc": []
+    },
+    {
+      "name": "host_and_project",
+      "model": "KeyRequest",
+      "body": {
+        "host_pool": "studio",
+        "project_id": "example",
+        "scopes": [
+          "render",
+          "session"
+        ]
+      },
+      "error": "value_error",
+      "loc": []
+    },
+    {
+      "name": "no_key_mode",
+      "model": "KeyRequest",
+      "body": {},
+      "error": "value_error",
+      "loc": []
+    },
+    {
+      "name": "project_without_scopes",
+      "model": "KeyRequest",
+      "body": {
+        "project_id": "example"
+      },
+      "error": "value_error",
+      "loc": []
+    },
+    {
+      "name": "scopes_without_project",
+      "model": "KeyRequest",
+      "body": {
+        "scopes": [
+          "render"
+        ]
+      },
+      "error": "value_error",
+      "loc": []
+    },
+    {
+      "name": "unknown_option",
+      "model": "JobRequest",
+      "body": {
+        "scene_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "frames": [
+          1,
+          5
+        ],
+        "pools": [
+          "studio"
+        ]
+      },
+      "error": "extra_forbidden",
+      "loc": [
+        "pools"
+      ]
+    },
+    {
+      "name": "unknown_nested_option",
+      "model": "JobRequest",
+      "body": {
+        "scene_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "frames": [
+          1,
+          5
+        ],
+        "render": {
+          "sample": 8
+        }
+      },
+      "error": "extra_forbidden",
+      "loc": [
+        "render",
+        "sample"
+      ]
+    },
+    {
+      "name": "missing_frames",
+      "model": "JobRequest",
+      "body": {
+        "scene_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "error": "missing",
+      "loc": [
+        "frames"
+      ]
+    },
+    {
+      "name": "null_frames",
+      "model": "JobRequest",
+      "body": {
+        "scene_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "frames": null
+      },
+      "error": "tuple_type",
+      "loc": [
+        "frames"
+      ]
+    },
+    {
+      "name": "string_frame",
+      "model": "JobRequest",
+      "body": {
+        "scene_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "frames": [
+          1,
+          "4"
+        ]
+      },
+      "error": "int_type",
+      "loc": [
+        "frames",
+        1
+      ]
+    },
+    {
+      "name": "pool_and_filter",
+      "model": "JobRequest",
+      "body": {
+        "scene_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "frames": [
+          1,
+          5
+        ],
+        "pool": "studio",
+        "provider": "local"
+      },
+      "error": "value_error",
+      "loc": []
+    },
+    {
+      "name": "unordered_frames",
+      "model": "JobRequest",
+      "body": {
+        "scene_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "frames": [
+          5,
+          1
+        ]
+      },
+      "error": "value_error",
+      "loc": []
+    },
+    {
+      "name": "width_low",
+      "model": "JobRequest",
+      "body": {
+        "scene_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "frames": [
+          1,
+          5
+        ],
+        "render": {
+          "width": 15,
+          "height": 720,
+          "samples": 16,
+          "format": "png"
+        }
+      },
+      "error": "greater_than_equal",
+      "loc": [
+        "render",
+        "width"
+      ]
+    },
+    {
+      "name": "height_high",
+      "model": "JobRequest",
+      "body": {
+        "scene_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "frames": [
+          1,
+          5
+        ],
+        "render": {
+          "width": 1280,
+          "height": 16385,
+          "samples": 16,
+          "format": "png"
+        }
+      },
+      "error": "less_than_equal",
+      "loc": [
+        "render",
+        "height"
+      ]
+    },
+    {
+      "name": "samples_low",
+      "model": "JobRequest",
+      "body": {
+        "scene_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "frames": [
+          1,
+          5
+        ],
+        "render": {
+          "width": 1280,
+          "height": 720,
+          "samples": 0,
+          "format": "png"
+        }
+      },
+      "error": "greater_than_equal",
+      "loc": [
+        "render",
+        "samples"
+      ]
+    },
+    {
+      "name": "samples_high",
+      "model": "JobRequest",
+      "body": {
+        "scene_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "frames": [
+          1,
+          5
+        ],
+        "render": {
+          "width": 1280,
+          "height": 720,
+          "samples": 65537,
+          "format": "png"
+        }
+      },
+      "error": "less_than_equal",
+      "loc": [
+        "render",
+        "samples"
+      ]
+    },
+    {
+      "name": "conflicting_override",
+      "model": "RetryRequest",
+      "body": {
+        "auto": true,
+        "pool": "studio"
+      },
+      "error": "value_error",
+      "loc": []
+    },
+    {
+      "name": "preview_is_not_a_kind",
+      "model": "CommandRequest",
+      "body": {
+        "command_id": "run-1",
+        "generation": 1,
+        "kind": "preview",
+        "preview": {
+          "frames": [
+            1
+          ],
+          "render": {
+            "width": 512,
+            "height": 288,
+            "samples": 4,
+            "format": "jpeg"
+          }
+        }
+      },
+      "error": "enum",
+      "loc": [
+        "kind"
+      ]
+    },
+    {
+      "name": "empty_run",
+      "model": "CommandRequest",
+      "body": {
+        "command_id": "run-1",
+        "generation": 1,
+        "kind": "run"
+      },
+      "error": "value_error",
+      "loc": []
+    },
+    {
+      "name": "save_with_code",
+      "model": "CommandRequest",
+      "body": {
+        "command_id": "run-1",
+        "generation": 1,
+        "kind": "save",
+        "code": "print(42)"
+      },
+      "error": "value_error",
+      "loc": []
+    },
+    {
+      "name": "unknown_status",
+      "model": "PoolsAnswer",
+      "body": {
+        "paused": false,
+        "pools": [
+          {
+            "pool": "future",
+            "provider": "local",
+            "backend": "metal",
+            "region": "local",
+            "gpu": "metal",
+            "cpu": 8,
+            "memory_gib": 16,
+            "enabled": true,
+            "image_ready": true,
+            "price_nano_usd_per_second": 0,
+            "max_workers": 1,
+            "status": "future"
+          }
+        ]
+      },
+      "error": "enum",
+      "loc": [
+        "pools",
+        0,
+        "status"
+      ]
+    },
+    {
+      "name": "negative_wait",
+      "model": "WaitSeconds",
+      "body": -1,
+      "error": "greater_than_equal",
+      "loc": []
+    },
+    {
+      "name": "wait_over_limit",
+      "model": "WaitSeconds",
+      "body": 26,
+      "error": "less_than_equal",
+      "loc": []
+    }
+  ],
+  "secret_fields": [
+    "NewKeyAnswer.key",
+    "PictureAnswer.data",
+    "SignedUpload.url",
+    "SignedUpload.headers",
+    "Download.url"
+  ]
+}

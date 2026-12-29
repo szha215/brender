@@ -1,0 +1,31 @@
+version = 1
+
+[[annotations]]
+path = [
+    "**",
+]
+SPDX-FileCopyrightText = "2026 The brender authors"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = [
+    "crates/brender-core/**",
+    "crates/brender-cloud/**",
+    "crates/brender-server-local/**",
+    "crates/brender-worker/**",
+    "crates/brender-capture/**",
+    "crates/brender-host/**",
+    "crates/brender-cli/**",
+    "deploy/**",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 The brender authors"
+SPDX-License-Identifier = "AGPL-3.0-or-later"
+
+[[annotations]]
+path = [
+    "runtime/blender/**",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 The brender authors"
+SPDX-License-Identifier = "GPL-3.0-or-later"

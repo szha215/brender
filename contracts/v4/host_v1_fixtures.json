@@ -1,0 +1,190 @@
+{
+  "positive": [
+    {
+      "name": "available",
+      "model": "HostPollRequest",
+      "body": {
+        "session_id": "host-1",
+        "worker_protocol": 4,
+        "blender_version": "5.3.1"
+      }
+    },
+    {
+      "name": "busy",
+      "model": "HostPollRequest",
+      "body": {
+        "session_id": "host-1",
+        "worker_protocol": 4,
+        "blender_version": "5.3.1",
+        "running_execution_id": "order-1",
+        "paused": true
+      }
+    },
+    {
+      "name": "idle",
+      "model": "HostPollAnswer",
+      "body": {}
+    },
+    {
+      "name": "pending",
+      "model": "HostPollAnswer",
+      "body": {
+        "pending_execution_id": "order-1",
+        "future_field": true
+      }
+    },
+    {
+      "name": "cancel",
+      "model": "HostPollAnswer",
+      "body": {
+        "cancel_execution_id": "order-1"
+      }
+    },
+    {
+      "name": "take_order",
+      "model": "HostTakeRequest",
+      "body": {
+        "session_id": "host-1",
+        "worker_protocol": 4,
+        "blender_version": "5.3.1"
+      }
+    },
+    {
+      "name": "launch",
+      "model": "HostTakeAnswer",
+      "body": {
+        "execution_id": "order-1",
+        "worker_id": "wrk-wwwwwwwwwwwwwwwwwwww",
+        "api_url": "https://api.invalid",
+        "start_token": "fixture-start-only",
+        "timeout_seconds": 900,
+        "image_slot": 1,
+        "image_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "name": "ended",
+      "model": "HostEndedRequest",
+      "body": {
+        "session_id": "host-1",
+        "started_at": "2026-01-01T00:00:00Z",
+        "ended_at": "2026-01-01T00:01:00Z"
+      }
+    },
+    {
+      "name": "disconnect",
+      "model": "HostDisconnectRequest",
+      "body": {
+        "session_id": "host-1"
+      }
+    }
+  ],
+  "negative": [
+    {
+      "name": "unknown_option",
+      "model": "HostPollRequest",
+      "body": {
+        "session_id": "host-1",
+        "worker_protocol": 4,
+        "blender_version": "5.3.1",
+        "wait_seconds": 6
+      },
+      "error": "extra_forbidden",
+      "loc": [
+        "wait_seconds"
+      ]
+    },
+    {
+      "name": "zero_protocol",
+      "model": "HostPollRequest",
+      "body": {
+        "session_id": "host-1",
+        "worker_protocol": 0,
+        "blender_version": "5.3.1"
+      },
+      "error": "greater_than",
+      "loc": [
+        "worker_protocol"
+      ]
+    },
+    {
+      "name": "string_protocol",
+      "model": "HostPollRequest",
+      "body": {
+        "session_id": "host-1",
+        "worker_protocol": "4",
+        "blender_version": "5.3.1"
+      },
+      "error": "int_type",
+      "loc": [
+        "worker_protocol"
+      ]
+    },
+    {
+      "name": "missing_session",
+      "model": "HostPollRequest",
+      "body": {
+        "blender_version": "5.3.1",
+        "worker_protocol": 4
+      },
+      "error": "missing",
+      "loc": [
+        "session_id"
+      ]
+    },
+    {
+      "name": "invalid_session",
+      "model": "HostTakeRequest",
+      "body": {
+        "session_id": "../host"
+      },
+      "error": "string_pattern_mismatch",
+      "loc": [
+        "session_id"
+      ]
+    },
+    {
+      "name": "invalid_worker",
+      "model": "HostTakeAnswer",
+      "body": {
+        "execution_id": "order-1",
+        "worker_id": "wrk-1",
+        "api_url": "https://api.invalid",
+        "start_token": "fixture-start-only",
+        "timeout_seconds": 900,
+        "image_slot": 1,
+        "image_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "error": "string_pattern_mismatch",
+      "loc": [
+        "worker_id"
+      ]
+    },
+    {
+      "name": "invalid_execution",
+      "model": "HostPollAnswer",
+      "body": {
+        "held_execution_id": "/order"
+      },
+      "error": "string_pattern_mismatch",
+      "loc": [
+        "held_execution_id"
+      ]
+    },
+    {
+      "name": "missing_timezone",
+      "model": "HostEndedRequest",
+      "body": {
+        "session_id": "host-1",
+        "ended_at": "2026-01-01T00:00:00"
+      },
+      "error": "timezone_aware",
+      "loc": [
+        "ended_at"
+      ]
+    }
+  ],
+  "secret_fields": [
+    "HostTakeAnswer.start_token"
+  ]
+}
