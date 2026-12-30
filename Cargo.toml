@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/brender-capture", "crates/brender-cli", "crates/brender-client", "crates/brender-host", "crates/brender-mcp", "crates/brender-protocol", "crates/brender-worker", "xtask"]
+members = ["crates/brender-capture", "crates/brender-cli", "crates/brender-client", "crates/brender-core", "crates/brender-host", "crates/brender-mcp", "crates/brender-protocol", "crates/brender-worker", "xtask"]
 
 [workspace.package]
 edition = "2024"
