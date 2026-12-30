@@ -171,6 +171,12 @@ pub fn diagnostic(text: &str) {
     let _ = writeln!(io::stderr().lock(), "{}", redact_text(&printable(text)));
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OutputMode {
+    Single,
+    Stream,
+}
+
 impl Output {
     pub fn progress(&self, message: &str) {
         if !self.quiet && !self.json && !self.compact {
@@ -178,7 +184,7 @@ impl Output {
         }
     }
 
-    fn prepare_json(&self, data: &mut Value) {
+    pub fn prepare_json(&self, data: &mut Value) {
         match data {
             Value::Object(fields) => {
                 if self.compact {
@@ -194,8 +200,12 @@ impl Output {
         }
     }
 
-    pub fn finish(&self, result: Result) -> ExitCode {
-        let mut report = result.unwrap_or_else(|error| Report::failure(&error));
+    pub fn finish(&self, result: Result<Option<Report>>, mode: OutputMode) -> ExitCode {
+        let mut report = match result {
+            Ok(Some(report)) => report,
+            Ok(None) => return Exit::Done.into(),
+            Err(error) => Report::failure(&error),
+        };
         for message in &report.diagnostics {
             diagnostic(message);
         }
@@ -206,7 +216,7 @@ impl Output {
             {
                 fields.insert("api_url".into(), json!(origin));
             }
-            if self.compact {
+            if self.compact || mode == OutputMode::Stream {
                 report.data.to_string()
             } else {
                 format!("{:#}", report.data)

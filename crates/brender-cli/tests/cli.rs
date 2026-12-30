@@ -19,6 +19,8 @@ use tokio::{
 mod jobs;
 #[path = "cli/mcp.rs"]
 mod mcp;
+#[path = "cli/ps.rs"]
+mod ps;
 #[path = "cli/recovery.rs"]
 mod recovery;
 #[path = "cli/sessions.rs"]

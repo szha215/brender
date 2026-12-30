@@ -1,4 +1,5 @@
 use crate::{
+    client::fleet::{HostStatus, WorkerActivityState},
     client::{CommandState, JobState, PoolStatus, Provider, SessionState, WaitingReason},
     wire::{CommandKind, FailureReason, ImageFormat},
     worker::EndReason,
@@ -38,6 +39,22 @@ macro_rules! wire_names {
         }
     };
 }
+
+wire_names!(HostStatus, host_status_matches_serde,
+    Online => "online",
+    Paused => "paused",
+    Draining => "draining",
+    Offline => "offline",
+);
+
+wire_names!(WorkerActivityState, worker_activity_state_matches_serde,
+    Starting => "starting",
+    Idle => "idle",
+    Rendering => "rendering",
+    SessionReady => "session_ready",
+    SessionBusy => "session_busy",
+    Stopping => "stopping",
+);
 
 wire_names!(Provider, provider_matches_serde,
     Local => "local",

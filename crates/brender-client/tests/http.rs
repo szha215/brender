@@ -10,6 +10,8 @@ use tokio::{
 
 #[path = "http/control.rs"]
 mod control;
+#[path = "http/fleet.rs"]
+mod fleet;
 #[path = "http/transfers.rs"]
 mod transfers;
 #[path = "http/workflow.rs"]

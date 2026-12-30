@@ -5,6 +5,7 @@ mod config;
 mod doctor;
 mod error;
 mod files;
+mod fleet;
 mod jobs;
 mod pools;
 mod sessions;
@@ -16,11 +17,12 @@ pub use workflow::{
 };
 
 pub use api::{BrenderApi, CallPolicy, Retry};
-pub use brender_protocol::client::{Placed, Placement};
+pub use brender_protocol::client::{Placed, Placement, fleet::FleetEventEnvelope};
 pub use config::{ClientConfig, read_private_key};
 pub use doctor::{Check, DoctorMode, DoctorReport, NamedCheck};
 pub use error::{ClientError, ConfigProblem, ErrorClass};
 pub use files::Overwrite;
+pub use fleet::FleetEventStream;
 pub use target::{PlacementDefault, ResolvedTarget, SkipReason, SkippedEntry};
 
 pub const DEFAULT_DOWNLOAD_CONCURRENCY: usize = 4;

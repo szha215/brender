@@ -22,6 +22,9 @@ fn all_client_futures_are_send() -> Result<(), Box<dyn std::error::Error>> {
     let download =
         serde_json::from_value(json!({"url":"https://example.org","md5":"a".repeat(32),"size":1}))?;
     assert_send(api.health());
+    assert_send(api.fleet());
+    assert_send(api.fleet_events(Some("42")));
+    assert_send(None::<brender_client::FleetEventStream>);
     assert_send(api.doctor(DoctorMode::Online));
     assert_send(api.list_pools());
     assert_send(api.submit_job(&render, "once"));

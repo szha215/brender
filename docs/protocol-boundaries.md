@@ -21,7 +21,13 @@ cover accepted messages and specific failures.
 
 The CLI and MCP server share the client. `BRENDER_API_KEY` takes precedence
 over the configured key. Verify server health and authentication before using
-a remote deployment. Read-only dashboard credentials cannot access pictures.
+a remote deployment.
+
+Read-only dashboard credentials can fetch a snapshot with `GET /v1/fleet`
+and follow Server-Sent Events with `GET /v1/fleet/events`. They cannot
+access pictures. See the
+[fleet telemetry contract](adr/0005-fleet-telemetry-contract.md) for event
+types and cursor resumption.
 
 Session previews use a `run` command with a `preview` field. The cumulative
 inline picture limit per response is **614,400 decoded bytes**. Use signed

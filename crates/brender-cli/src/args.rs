@@ -64,6 +64,14 @@ fn mcp_help(command: clap::Command) -> clap::Command {
 pub enum ClientCommand {
     #[command(about = "List pools in service order with availability and prices")]
     Pools,
+    #[command(about = "Show fleet hosts, workers and active work")]
+    Ps {
+        #[arg(
+            long,
+            help = "Stream updates (one JSON object per line with --json or --compact)"
+        )]
+        watch: bool,
+    },
     #[command(about = "Check client configuration and service readiness")]
     Doctor {
         #[arg(long, help = "Skip network checks")]

@@ -7,7 +7,7 @@ use brender_mcp::McpError;
 use clap::Parser;
 
 use args::{Cli, ClientCommand, Command};
-use output::{Exit, Report, diagnostic};
+use output::{Exit, OutputMode, Report, diagnostic};
 
 mod args;
 mod commands;
@@ -60,13 +60,19 @@ async fn execute(
     config: Option<String>,
     url: Option<String>,
 ) -> ExitCode {
+    let mode = match command {
+        ClientCommand::Ps { watch: true } => OutputMode::Stream,
+        _ => OutputMode::Single,
+    };
     tokio::select! {
-        result = run(command, &output, config, url) => output.finish(result),
+        result = run(command, &output, config, url) => output.finish(result, mode),
         signal = tokio::signal::ctrl_c() => {
             if let Err(error) = signal {
-                return output.finish(Err(error.into()));
+                return output.finish(Err(error.into()), mode);
             }
-            diagnostic("brender: interrupted. Submitted jobs and sessions may still be running.");
+            if mode == OutputMode::Single {
+                diagnostic("brender: interrupted. Submitted jobs and sessions may still be running.");
+            }
             Exit::Interrupted.into()
         }
     }
@@ -117,7 +123,7 @@ async fn run(
     flags: &args::Output,
     path: Option<String>,
     url: Option<String>,
-) -> Result {
+) -> Result<Option<Report>> {
     let connect = || {
         let config = load_config(path.as_deref(), url.as_deref())?;
         Ok((BrenderApi::new(config.clone())?, config))
@@ -133,6 +139,7 @@ async fn run(
             commands::doctor::run(connect().map(|(api, _)| api), mode).await
         }
         ClientCommand::Pools => commands::pools::run(&connect()?.0).await,
+        ClientCommand::Ps { watch } => return commands::ps::run(&connect()?.0, flags, watch).await,
         ClientCommand::Scene(scene) => commands::scenes::run(&connect()?.0, scene).await,
         ClientCommand::Job(job) => {
             let (api, config) = connect()?;
@@ -143,4 +150,5 @@ async fn run(
             commands::sessions::run(&api, &config, flags, session).await
         }
     }
+    .map(Some)
 }

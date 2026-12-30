@@ -81,6 +81,7 @@ dependencies = [
  "brender-mcp",
  "brender-protocol",
  "clap",
+ "futures-util",
  "serde_json",
  "tempfile",
  "tokio",

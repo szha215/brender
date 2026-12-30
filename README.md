@@ -31,6 +31,9 @@ The default file is `~/.config/brender/brender.toml` or
 `$XDG_CONFIG_HOME/brender/brender.toml`. Set `BRENDER_CONFIG` to use another file.
 Use `brender doctor --offline` to check configuration without contacting the service.
 
+Use `brender ps` to see hosts, pools, workers and active jobs or sessions.
+Run `brender ps --watch` for live updates, or add `--json` or `--compact` for NDJSON.
+
 ### Choose a pool
 
 Use `--on` with a preset, pool ID, provider, GPU, `provider/GPU` (such as

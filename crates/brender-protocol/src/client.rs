@@ -12,6 +12,7 @@ use crate::{checked_struct, redacted_display};
 
 pub use crate::types::WaitSeconds;
 mod answers;
+pub mod fleet;
 pub use answers::*;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

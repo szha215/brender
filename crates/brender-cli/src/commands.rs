@@ -21,6 +21,7 @@ pub mod doctor;
 pub mod init;
 pub mod jobs;
 pub mod pools;
+pub mod ps;
 pub mod scenes;
 pub mod sessions;
 

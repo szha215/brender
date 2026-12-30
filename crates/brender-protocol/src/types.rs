@@ -145,6 +145,7 @@ pattern!(OperationId, r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$");
 pattern!(JobId, r"^job-[a-z2-7]{20}$");
 pattern!(SessionId, r"^ses-[a-z2-7]{20}$");
 pattern!(WorkerId, r"^wrk-[a-z2-7]{20}$");
+pattern!(HostId, r"^[a-z0-9][a-z0-9-]{0,63}$");
 pattern!(KeyId, r"^[a-z2-7]{12}$");
 pattern!(PoolId, r"^[a-z][a-z0-9-]{0,20}$");
 pattern!(ProjectId, r"^[a-z][a-z0-9-]{1,30}$");
