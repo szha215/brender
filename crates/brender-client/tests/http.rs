@@ -49,6 +49,20 @@ impl Server {
             .with_deadline(Duration::from_secs(6)))
     }
 
+    async fn accept_post(&self, path: &str, body: &[u8]) -> Test<Exchange> {
+        let mut exchange = self.accept(&format!("POST {path}")).await?;
+        let Some(length) = exchange.headers.get("content-length") else {
+            exchange
+                .stream
+                .write_all(b"HTTP/1.1 411 Length Required\r\nContent-Length: 0\r\n\r\n")
+                .await?;
+            return Err(format!("411 Length Required for POST {path}").into());
+        };
+        assert_eq!(length, &body.len().to_string());
+        assert_eq!(exchange.body, body);
+        Ok(exchange)
+    }
+
     async fn accept(&self, route: &str) -> Test<Exchange> {
         let (stream, _) = timeout(Duration::from_secs(5), self.listener.accept()).await??;
         let mut reader = BufReader::new(stream);

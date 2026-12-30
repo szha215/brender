@@ -241,6 +241,39 @@ async fn save_uses_generation_and_command_identity_then_polls_inline() -> Test {
 }
 
 #[tokio::test]
+async fn cancel_and_retry_send_explicit_lengths_with_and_without_placement() -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?;
+    let id = JOB.parse()?;
+    let placement = serde_json::from_value(json!({"auto":true}))?;
+    let serve = async {
+        server
+            .accept_post(&format!("/v1/jobs/{JOB}/cancel"), b"")
+            .await?
+            .answer(200, job("cancelled"))
+            .await?;
+        let retry = format!("/v1/jobs/{JOB}/retry");
+        for body in [b"".as_slice(), br#"{"auto":true}"#] {
+            server
+                .accept_post(&retry, body)
+                .await?
+                .answer(200, job("queued"))
+                .await?;
+        }
+        Test::Ok(())
+    };
+    let run = async {
+        api.cancel_job(&id).await?;
+        api.retry_job(&id, "default", None).await?;
+        api.retry_job(&id, "auto", Some(&placement)).await
+    };
+    let (answer, wire) = tokio::join!(run, serve);
+    wire?;
+    assert_eq!(answer?.state, JobState::Queued);
+    Ok(())
+}
+
+#[tokio::test]
 async fn retry_without_placement_sends_no_body_and_a_late_refusal_is_uncertain() -> Test {
     let server = Server::start().await?;
     let api = server.api()?;
@@ -248,12 +281,13 @@ async fn retry_without_placement_sends_no_body_and_a_late_refusal_is_uncertain()
     let retry = serde_json::from_value(json!({}))?;
     let serve = async {
         for status in [429, 409] {
-            let exchange = server.accept(&format!("POST /v1/jobs/{JOB}/retry")).await?;
+            let exchange = server
+                .accept_post(&format!("/v1/jobs/{JOB}/retry"), b"")
+                .await?;
             assert_eq!(
                 exchange.headers.get("idempotency-key").map(String::as_str),
                 Some("same")
             );
-            assert_eq!(exchange.body, b"");
             assert!(!exchange.headers.contains_key("content-type"));
             exchange
                 .answer(status, json!({"code":"wrong_state","message":"ended"}))

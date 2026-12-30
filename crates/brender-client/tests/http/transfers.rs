@@ -55,9 +55,8 @@ async fn upload_confirms_uncertain_put_before_renewing_and_accepts_precondition_
             assert!(put.body == data);
             put.bytes(status, "", b"").await?;
             let confirm = server
-                .accept(&format!("POST /v1/scenes/{HASH}/confirm"))
+                .accept_post(&format!("/v1/scenes/{HASH}/confirm"), b"")
                 .await?;
-            assert_eq!(confirm.body, b"");
             if status == 503 {
                 confirm
                     .answer(409, json!({"code":"scene_missing","message":"missing"}))

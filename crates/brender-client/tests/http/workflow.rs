@@ -455,7 +455,7 @@ async fn stop_without_wait_budget_retains_nonterminal_answer() -> Test {
     let id = SESSION.parse()?;
     let serve = async {
         server
-            .accept(&format!("POST /v1/sessions/{SESSION}/stop"))
+            .accept_post(&format!("/v1/sessions/{SESSION}/stop"), b"")
             .await?
             .answer(200, session("busy", "stopping"))
             .await

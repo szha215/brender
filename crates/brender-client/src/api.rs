@@ -1,7 +1,11 @@
 use std::{sync::Arc, time::Duration};
 
 use brender_protocol::{client::HealthAnswer, types::SecretUrl, wire::ErrorAnswer};
-use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url, redirect, retry};
+use reqwest::{
+    Client, Method, RequestBuilder, Response, StatusCode, Url,
+    header::{CONTENT_LENGTH, HeaderValue},
+    redirect, retry,
+};
 use serde::de::DeserializeOwned;
 use tokio::time::{sleep, timeout};
 
@@ -141,7 +145,17 @@ impl BrenderApi {
     }
 
     pub(crate) async fn send(&self, request: RequestBuilder) -> Result<Response> {
-        let request = request.build().map_err(|_| ClientError::InvalidRequest)?;
+        let mut request = request.build().map_err(|_| ClientError::InvalidRequest)?;
+        if matches!(
+            *request.method(),
+            Method::POST | Method::PUT | Method::PATCH
+        ) && request.body().is_none()
+            && !request.headers().contains_key(CONTENT_LENGTH)
+        {
+            request
+                .headers_mut()
+                .insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+        }
         require_safe(request.url(), &self.config.api_url)?;
         Ok(self.client.execute(request).await?)
     }
