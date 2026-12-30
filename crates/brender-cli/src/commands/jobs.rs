@@ -18,7 +18,7 @@ use super::{WAIT_BUDGET, mutation_api};
 use crate::{
     Result,
     args::{Job, Output, Submit, render},
-    output::{Exit, Recovery, Report, diagnostic},
+    output::{Exit, Recovery, Report, cost, diagnostic},
 };
 
 pub async fn run(api: &BrenderApi, config: &ClientConfig, flags: &Output, job: Job) -> Result {
@@ -62,7 +62,7 @@ pub async fn run(api: &BrenderApi, config: &ClientConfig, flags: &Output, job: J
             timeout,
             to,
             overwrite,
-        } => wait(api, &job_id, timeout, to.as_deref(), overwrite).await,
+        } => wait(api, &job_id, timeout, to.as_deref(), overwrite, |_| {}).await,
         Job::Download {
             job_id,
             to,
@@ -82,13 +82,12 @@ async fn submit(api: &BrenderApi, config: &ClientConfig, flags: &Output, args: S
         .create
         .resolve(api, config, PlacementDefault::UseConfig, flags)
         .await?;
-    flags.progress("Uploading scene");
     let mut request = JobRequest {
         pool: None,
         provider: None,
         region: None,
         gpu: None,
-        scene_sha256: api.upload_scene(&args.scene).await?.sha256,
+        scene_sha256: super::scenes::resolve(api, &args.scene, flags).await?,
         frames: args.frames.0,
         render: RenderSettingsIn {
             camera: args.camera,
@@ -112,20 +111,43 @@ async fn submit(api: &BrenderApi, config: &ClientConfig, flags: &Output, args: S
         return Ok(describe(&answer));
     }
     diagnostic(answer.job_id.as_ref());
+    let mut progress = progress(flags);
+    progress(&answer);
     wait(
         api,
         &answer.job_id,
         args.timeout,
         args.to.as_deref(),
         args.overwrite,
+        progress,
     )
     .await
 }
 
+fn progress(flags: &Output) -> impl FnMut(&JobAnswer) {
+    let mut last = String::new();
+    move |job| {
+        let message = match job.state {
+            JobState::Queued | JobState::Creating => "waiting".to_owned(),
+            JobState::Running => format!("running {}/{} frames", job.frames.done, job.frames.total),
+            _ => return,
+        };
+        if message != last {
+            flags.progress(&message);
+            last = message;
+        }
+    }
+}
+
 fn describe(job: &JobAnswer) -> Report {
     let mut text = format!(
-        "{}  {}  pool {}  {}/{} frames",
-        job.job_id, job.state, job.pool, job.frames.done, job.frames.total
+        "{}  {}  pool {}  {}/{} frames  {}",
+        job.job_id,
+        job.state,
+        job.pool,
+        job.frames.done,
+        job.frames.total,
+        cost(&job.cost, !job.state.ended())
     );
     if let Some(failure) = &job.failure {
         let _ = write!(text, "\nFailed: {}", failure.reason);
@@ -195,9 +217,10 @@ async fn wait(
     timeout: Option<u64>,
     to: Option<&Path>,
     overwrite: Overwrite,
+    progress: impl FnMut(&JobAnswer),
 ) -> Result {
     let budget = timeout.map_or(WAIT_BUDGET, Duration::from_secs);
-    let job = match api.wait_for_job(id, budget).await {
+    let job = match api.wait_for_job_with_progress(id, budget, progress).await {
         Err(error) => {
             return Ok(Report::resume(
                 &error,

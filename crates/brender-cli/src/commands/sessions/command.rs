@@ -1,5 +1,6 @@
 use std::{
     fmt::Write,
+    io,
     path::{Path, PathBuf},
 };
 
@@ -134,7 +135,6 @@ pub async fn outcome(
         let _ = write!(text, "\nSaved scene: {hash}");
     }
     let pictures = std::mem::take(&mut answer.pictures);
-    let picture_count = pictures.len();
     answer.code.clear();
     let mut data = json!(answer);
     let fields = data.as_object_mut().ok_or(ClientError::Json)?;
@@ -144,6 +144,7 @@ pub async fn outcome(
     report.exit = exit;
     let folder = to.unwrap_or_else(|| PathBuf::from(session.as_ref()));
     let mut files = Vec::new();
+    let mut errors = Vec::new();
     for picture in pictures {
         match download(api, &folder, answer.sequence, picture).await {
             Ok(file) => {
@@ -152,16 +153,18 @@ pub async fn outcome(
             }
             Err(error) => {
                 report.exit = Exit::Failed;
-                report.insert("pictures_not_fetched", json!(error.to_string()))?;
+                errors.push(error.to_string());
                 report
                     .diagnostics
                     .push(format!("brender: picture download failed ({error})"));
-                break;
             }
         }
     }
+    if !errors.is_empty() {
+        report.insert("pictures_not_fetched", json!(errors.join(", ")))?;
+    }
     report.insert("files", json!(files))?;
-    if !command_ended(answer.state) || files.len() < picture_count {
+    if !command_ended(answer.state) || !errors.is_empty() {
         let hint = format!("brender session result {session} {}", answer.command_id);
         report.insert("recovery", json!(hint))?;
         report
@@ -178,12 +181,38 @@ async fn download(
     picture: PictureAnswer,
 ) -> Result<PathBuf> {
     let name = PictureName::try_from(picture.name).map_err(|_| ClientError::Json)?;
-    fs::create_dir_all(folder).await?;
-    if !fs::symlink_metadata(folder).await?.is_dir() {
-        return Err(ClientError::DestinationExists);
-    }
     let path = folder.join(format!("{sequence}-{name}"));
+    if let Some(data) = picture.data {
+        picture
+            .download
+            .verify(data.expose().as_ref())
+            .map_err(|_| ClientError::IntegrityMismatch)?;
+        return tokio::task::spawn_blocking(move || {
+            prepare_folder(path.parent().ok_or(ClientError::InvalidRequest)?)?;
+            crate::commands::write_file(&path, data.expose().as_ref(), Overwrite::Refuse)?;
+            Ok(path)
+        })
+        .await
+        .map_err(io::Error::other)?;
+    }
+    let folder = folder.to_owned();
+    tokio::task::spawn_blocking(move || prepare_folder(&folder))
+        .await
+        .map_err(io::Error::other)??;
     api.download(&picture.download, &path, Overwrite::Refuse)
         .await?;
     Ok(path)
+}
+
+fn prepare_folder(folder: &Path) -> Result<()> {
+    let folder = folder.components().as_path();
+    if let Err(error) = std::fs::create_dir_all(folder)
+        && error.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(error.into());
+    }
+    if !std::fs::symlink_metadata(folder)?.is_dir() {
+        return Err(ClientError::DestinationExists);
+    }
+    Ok(())
 }

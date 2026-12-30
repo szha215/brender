@@ -1,8 +1,42 @@
 use brender_client::BrenderApi;
 use brender_protocol::client::SceneState;
+use brender_protocol::types::Sha256;
 use serde_json::json;
+use std::path::Path;
 
-use crate::{Result, args::Scene, output::Report};
+use crate::{
+    Result,
+    args::{Output, Scene},
+    output::Report,
+};
+
+pub async fn resolve(api: &BrenderApi, scene: &Path, flags: &Output) -> Result<Sha256> {
+    if let Some(hash) = scene.to_str().and_then(|s| s.parse::<Sha256>().ok()) {
+        match tokio::fs::symlink_metadata(scene).await {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                flags.progress(&format!("Using stored scene {:.12}", hash.as_ref()));
+                return Ok(hash);
+            }
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+    }
+    let mut uploaded = false;
+    let hash = api
+        .upload_scene_with_progress(scene, || {
+            uploaded = true;
+            flags.progress("Uploading scene");
+        })
+        .await?
+        .sha256;
+    if !uploaded {
+        flags.progress(&format!(
+            "Scene already stored (reusing {:.12})",
+            hash.as_ref()
+        ));
+    }
+    Ok(hash)
+}
 
 pub async fn run(api: &BrenderApi, scene: Scene) -> Result {
     let (answer, file) = match scene {

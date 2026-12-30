@@ -4,12 +4,13 @@ use brender_client::{
 };
 use brender_protocol::client::{SessionAnswer, SessionRequest, SessionState};
 use serde_json::json;
+use std::collections::HashSet;
 
 use super::{WAIT_BUDGET, mutation_api};
 use crate::{
     Result,
     args::{Output, Session, Start},
-    output::{Exit, Recovery, Report, diagnostic},
+    output::{Exit, Recovery, Report, cost, diagnostic},
 };
 
 mod command;
@@ -34,7 +35,10 @@ pub async fn run(
             command,
             to,
         } => command::outcome(api, &session_id, (&command).into(), to).await,
-        Session::Status { session_id } => Ok(describe(&api.session_status(&session_id).await?)),
+        Session::List | Session::Status { session_id: None } => list(api).await,
+        Session::Status {
+            session_id: Some(id),
+        } => Ok(describe(&api.session_status(&id).await?)),
         Session::Stop {
             session_id,
             download_to,
@@ -43,10 +47,62 @@ pub async fn run(
     }
 }
 
+async fn list(api: &BrenderApi) -> Result {
+    let mut sessions = Vec::new();
+    let mut lines = Vec::new();
+    let mut seen = HashSet::new();
+    let mut page = None;
+    loop {
+        let list = api.list_sessions(None, page.as_deref()).await?;
+        for mut item in list.sessions {
+            if session_ended(item.state) {
+                continue;
+            }
+            if item.cost.is_none() {
+                match api.session_status(&item.session_id).await {
+                    Ok(current) if current.session_id != item.session_id => {
+                        return Err(ClientError::Json);
+                    }
+                    Ok(current) if session_ended(current.state) => continue,
+                    Ok(current) => {
+                        item.state = current.state;
+                        item.pool = current.pool;
+                        item.cost = Some(current.cost);
+                    }
+                    Err(ClientError::NotFound) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            let charges = item
+                .cost
+                .as_ref()
+                .map_or_else(|| "cost unavailable".to_owned(), |value| cost(value, true));
+            lines.push(format!(
+                "{}  {}  pool {}  {charges}",
+                item.session_id, item.state, item.pool
+            ));
+            sessions.push(item);
+        }
+        let Some(next) = list.next_page else { break };
+        if !seen.insert(next.clone()) {
+            return Err(ClientError::Json);
+        }
+        page = Some(next);
+    }
+    if lines.is_empty() {
+        lines.push("No open sessions".into());
+    }
+    Ok(Report::new(json!({"sessions":sessions}), lines.join("\n")))
+}
+
 fn describe(answer: &SessionAnswer) -> Report {
     let mut text = format!(
-        "{}  {}  pool {}  generation {}",
-        answer.session_id, answer.state, answer.pool, answer.generation
+        "{}  {}  pool {}  generation {}  {}",
+        answer.session_id,
+        answer.state,
+        answer.pool,
+        answer.generation,
+        cost(&answer.cost, !session_ended(answer.state))
     );
     if let Some(save) = &answer.last_save {
         text.push_str("\nLast save: ");
@@ -64,9 +120,8 @@ async fn start(api: &BrenderApi, config: &ClientConfig, flags: &Output, args: St
         .create
         .resolve(api, config, PlacementDefault::UseConfig, flags)
         .await?;
-    flags.progress("Uploading scene");
     let mut request = SessionRequest {
-        scene_sha256: api.upload_scene(&args.scene).await?.sha256,
+        scene_sha256: super::scenes::resolve(api, &args.scene, flags).await?,
         pool: None,
         provider: None,
         region: None,

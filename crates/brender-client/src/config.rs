@@ -41,7 +41,30 @@ struct Settings {
     api_key_file: Option<PathBuf>,
     #[serde(alias = "default_pool")]
     default_target: Option<String>,
+    #[serde(deserialize_with = "deserialize_targets")]
     targets: BTreeMap<String, Vec<String>>,
+}
+
+fn deserialize_targets<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, Vec<String>>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entries {
+        One(String),
+        Many(Vec<String>),
+    }
+    let targets = BTreeMap::<String, Entries>::deserialize(deserializer)?;
+    Ok(targets
+        .into_iter()
+        .map(|(name, entries)| {
+            let entries = match entries {
+                Entries::One(entry) => vec![entry],
+                Entries::Many(entries) => entries,
+            };
+            (name, entries)
+        })
+        .collect())
 }
 
 impl ClientConfig {

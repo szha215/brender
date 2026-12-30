@@ -28,7 +28,7 @@ api_key = 'brender_aaaaaaaaaaaa_{}'
 default_pool = 'draw'
 [targets]
 draw = ['mac-1', 'gcp/l4']
-final = ['gcp/pro6000']
+final = 'gcp/pro6000'
 ",
             "2".repeat(64)
         ),
@@ -311,6 +311,28 @@ fn target_diagnostics_sanitize_every_selector_and_skip_reason() -> Result<(), Bo
         assert!(message.contains("draw [redacted]"));
         assert!(!message.contains("secret") && !message.contains('\u{202e}'));
         assert_eq!(format!("{error:?}"), message);
+    }
+    Ok(())
+}
+
+#[test]
+fn targets_reject_blank_and_non_string_entries() -> Result<(), Box<dyn Error>> {
+    let file = tempfile::NamedTempFile::new()?;
+    for (value, problem) in [
+        ("''", ConfigProblem::InvalidTarget),
+        ("[]", ConfigProblem::InvalidTarget),
+        ("['  ']", ConfigProblem::InvalidTarget),
+        ("1", ConfigProblem::InvalidToml),
+        ("['l4',false]", ConfigProblem::InvalidToml),
+    ] {
+        fs::write(file.path(), format!("[targets]\nfinal = {value}\n"))?;
+        let result = ClientConfig::from_environment(|name| match name {
+            "BRENDER_CONFIG" => Some(file.path().display().to_string()),
+            "BRENDER_API_URL" => Some("https://example.com".into()),
+            "BRENDER_API_KEY" => Some(format!("brender_aaaaaaaaaaaa_{}", "2".repeat(64))),
+            _ => None,
+        });
+        assert!(matches!(result,Err(ClientError::InvalidConfig(p)) if p == problem));
     }
     Ok(())
 }

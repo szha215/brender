@@ -3,7 +3,10 @@ use std::fmt::Write;
 use brender_client::BrenderApi;
 use serde_json::json;
 
-use crate::{Result, output::Report};
+use crate::{
+    Result,
+    output::{Report, usd},
+};
 
 const SECONDS_PER_HOUR: i128 = 3_600;
 const NANO_USD_PER_CENT: i128 = 10_000_000;
@@ -42,5 +45,15 @@ pub async fn run(api: &BrenderApi) -> Result {
         .collect::<Vec<_>>()
         .join(", ");
     let _ = write!(text, "Default order: {order}\nPaused: {}", answer.paused);
+    if let Some(left) = &answer.limits_left {
+        let _ = write!(
+            text,
+            "\nBudget left: {}/{} day, {}/{} month",
+            usd(left.day.left_nano_usd),
+            usd(left.day.limit_nano_usd),
+            usd(left.month.left_nano_usd),
+            usd(left.month.limit_nano_usd)
+        );
+    }
     Ok(Report::new(json!(answer), text))
 }

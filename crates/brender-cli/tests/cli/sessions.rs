@@ -15,7 +15,7 @@ pub(super) fn session(state: &str) -> Value {
     json!({
         "project_id":workspace,"session_id":SESSION,"state":state,"pool":"east",
         "scene_sha256":HASH,"image":image(),"minutes":10,"generation":2,
-        "cost":{"settled_nano_usd":0,"reserved_nano_usd":0},"cursor":"next","created_at":TIME,
+        "cost":{"settled_nano_usd":53_000_000,"reserved_nano_usd":17_000_000},"cursor":"next","created_at":TIME,
         "last_save":{"scene_sha256":HASH,"save_id":"save","saved_at":TIME,"last_sequence":2}
     })
 }
@@ -279,16 +279,57 @@ async fn preview_fetches_verified_files_without_exposing_inline_data_or_code() -
         "kind":"run","state":"done","code":"print(1)","cursor":"done","submitted_at":TIME,
         "pictures":[{"name":"render.jpg","download":server.download("preview"),"data":"YWJj"}]
     })).await?;
-    server
-        .accept("GET /preview?signature=secret")
-        .await?
-        .bytes(200, b"abc")
-        .await?;
     let data = result(child, 0).await?;
     assert!(data.get("code").is_none() && data.get("pictures").is_none());
     let file = format!("{SESSION}/1-render.jpg");
     assert_eq!(data.get("files"), Some(&json!([file])));
     assert_eq!(fs::read(server.root.path().join(file))?, b"abc");
+    Ok(())
+}
+
+#[tokio::test]
+async fn broken_and_existing_pictures_do_not_drop_later_inline_or_signed_previews() -> Test {
+    let server = Server::new().await?;
+    let dir = server.root.path().join(SESSION);
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("1-existing.jpg"), b"keep")?;
+    let child = server.start(&["session", "result", SESSION, "render", "--compact"])?;
+    server
+        .reply(
+            &format!("GET /v1/sessions/{SESSION}/commands/render?wait_seconds=25&pictures=inline"),
+            json!({"command_id":"render","generation":1,"sequence":1,"state":"done",
+            "kind":"run","submitted_at":TIME,"cursor":"done","pictures":[
+                {"name":"bad.jpg","download":server.download("unused"),"data":"YWJk"},
+                {"name":"existing.jpg","download":server.download("unused"),"data":"YWJj"},
+                {"name":"ok.jpg","download":server.download("unused"),"data":"YWJj"},
+                {"name":"large.jpg","download":server.download("signed")}
+            ]}),
+        )
+        .await?;
+    server
+        .accept("GET /signed?signature=secret")
+        .await?
+        .bytes(200, b"abc")
+        .await?;
+    let out = finish(child, 1).await?;
+    let data: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(
+        std::str::from_utf8(&out.stderr)?
+            .matches("picture download failed")
+            .count(),
+        2
+    );
+    assert_eq!(
+        data.get("files"),
+        Some(&json!([
+            format!("{SESSION}/1-ok.jpg"),
+            format!("{SESSION}/1-large.jpg")
+        ]))
+    );
+    assert!(!dir.join("1-bad.jpg").try_exists()?);
+    assert_eq!(fs::read(dir.join("1-existing.jpg"))?, b"keep");
+    assert_eq!(fs::read(dir.join("1-ok.jpg"))?, b"abc");
+    assert_eq!(fs::read(dir.join("1-large.jpg"))?, b"abc");
     Ok(())
 }
 
@@ -627,5 +668,153 @@ async fn accepted_stop_survives_a_failed_poll_or_history_read() -> Test {
         }
         assert!(!server.root.path().join("out.blend").exists());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn list_and_status_skip_closed_sessions_and_fetch_missing_costs() -> Test {
+    let server = Server::new().await?;
+    for action in ["list", "status"] {
+        let child = server.start(&["session", action])?;
+        server
+            .reply(
+                "GET /v1/sessions",
+                json!({"sessions":[session("ended")],"next_page":"b"}),
+            )
+            .await?;
+        let mut summary = session("ready");
+        if action == "list" {
+            summary.as_object_mut().ok_or("summary")?.remove("cost");
+        }
+        server
+            .reply("GET /v1/sessions?page=b", json!({"sessions":[summary]}))
+            .await?;
+        if action == "list" {
+            server
+                .reply(&format!("GET /v1/sessions/{SESSION}"), session("ready"))
+                .await?;
+        }
+        let out = finish(child, 0).await?;
+        let text = std::str::from_utf8(&out.stdout)?;
+        assert!(text.contains(SESSION) && text.contains("east") && text.contains("ready"));
+        assert!(!text.contains("ended"));
+        assert!(text.contains("$0.053 settled") && text.contains("$0.017 reserved"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_cost_lookup_keeps_the_summary_only_on_not_found() -> Test {
+    let server = Server::new().await?;
+    let mut summary = session("busy");
+    summary.as_object_mut().ok_or("summary")?.remove("cost");
+    let mut next = session("ready");
+    let second = "ses-cccccccccccccccccccc";
+    *next.get_mut("session_id").ok_or("id")? = json!(second);
+    for (status, exit) in [(404, 0), (403, 3)] {
+        let child = server.start(&["session", "list"])?;
+        server
+            .reply("GET /v1/sessions", json!({"sessions":[summary,next]}))
+            .await?;
+        server
+            .accept(&format!("GET /v1/sessions/{SESSION}"))
+            .await?
+            .answer(status, json!({}))
+            .await?;
+        let out = finish(child, exit).await?;
+        if status == 404 {
+            let text = std::str::from_utf8(&out.stdout)?;
+            assert!(text.contains(&format!("{SESSION}  busy  pool east  cost unavailable")));
+            assert!(text.contains(&format!("{second}  ready  pool east  $0.053 settled")));
+        } else {
+            assert!(std::str::from_utf8(&out.stderr)?.contains("permission denied"));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn start_reuses_stored_hash_and_stop_reports_final_cost() -> Test {
+    let server = Server::new().await?;
+    let child = server.start(&["session", "start", HASH, "--quiet"])?;
+    let post = server.accept("POST /v1/sessions").await?;
+    assert_eq!(post.json()?.get("scene_sha256"), Some(&json!(HASH)));
+    post.answer(201, session("ready")).await?;
+    assert_eq!(
+        finish(child, 0).await?.stderr,
+        format!("{SESSION}\n").as_bytes()
+    );
+    let child = server.start(&["session", "status", SESSION])?;
+    let route = format!("/v1/sessions/{SESSION}");
+    server
+        .reply(&format!("GET {route}"), session("ready"))
+        .await?;
+    let out = finish(child, 0).await?;
+    assert!(std::str::from_utf8(&out.stdout)?.contains("$0.017 reserved"));
+    let child = server.start(&["session", "stop", SESSION])?;
+    server
+        .reply(&format!("POST {route}/stop"), session("ended"))
+        .await?;
+    server
+        .reply(
+            &format!("GET {route}/commands?after_sequence=1&limit=20"),
+            json!({"commands":[]}),
+        )
+        .await?;
+    let out = finish(child, 0).await?;
+    let text = std::str::from_utf8(&out.stdout)?;
+    assert!(text.contains("$0.053 settled") && !text.contains("reserved"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn previews_follow_parent_links_but_refuse_linked_destinations() -> Test {
+    use std::os::unix::fs::symlink;
+    let server = Server::new().await?;
+    let root = server.root.path();
+    fs::create_dir(root.join("other"))?;
+    symlink("other", root.join("symlink_parent"))?;
+    symlink("other", root.join("out_link"))?;
+    symlink("other/out", root.join("1-render.jpg"))?;
+    symlink("other/out", root.join("1-signed.jpg"))?;
+    let nested = "symlink_parent/sub/out";
+    for dest in [".", "out_link", "out_link/", nested] {
+        let child = server.start(&["session", "result", SESSION, "render", "--to", dest])?;
+        server
+            .reply(
+                &format!(
+                    "GET /v1/sessions/{SESSION}/commands/render?wait_seconds=25&pictures=inline"
+                ),
+                json!({"command_id":"render","generation":1,"sequence":1,"state":"done",
+                "kind":"run","submitted_at":TIME,"cursor":"done","pictures":[
+                    {"name":"render.jpg","download":server.download("unused"),"data":"YWJj"},
+                    {"name":"signed.jpg","download":server.download("signed")}
+                ]}),
+            )
+            .await?;
+        if dest == nested {
+            server
+                .accept("GET /signed?signature=secret")
+                .await?
+                .bytes(200, b"abc")
+                .await?;
+            finish(child, 0).await?;
+            for name in ["1-render.jpg", "1-signed.jpg"] {
+                assert_eq!(fs::read(root.join("other/sub/out").join(name))?, b"abc");
+            }
+        } else {
+            let out = finish(child, 1).await?;
+            assert_eq!(
+                std::str::from_utf8(&out.stderr)?
+                    .matches("destination exists")
+                    .count(),
+                2
+            );
+            assert_eq!(fs::read_dir(root.join("other"))?.count(), 0);
+        }
+    }
+    assert!(root.join("1-render.jpg").is_symlink());
+    assert!(root.join("1-signed.jpg").is_symlink());
     Ok(())
 }

@@ -42,6 +42,7 @@ impl Default for CallPolicy {
 #[derive(Clone)]
 pub struct BrenderApi {
     client: Client,
+    storage_tls: Arc<tokio::sync::OnceCell<Client>>,
     pub(crate) config: Arc<ClientConfig>,
     pub(crate) policy: CallPolicy,
 }
@@ -54,18 +55,36 @@ pub(crate) enum RequestKind {
 
 impl BrenderApi {
     pub fn new(config: ClientConfig) -> Result<Self> {
+        let client = if config.api_url.scheme() == "https" {
+            Self::https_client()?
+        } else {
+            Self::client_with_roots(rustls::RootCertStore::empty())?
+        };
+        Ok(Self {
+            client,
+            storage_tls: Arc::default(),
+            config: Arc::new(config),
+            policy: CallPolicy::default(),
+        })
+    }
+
+    fn https_client() -> Result<Client> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-        if roots.is_empty() && config.api_url.scheme() == "https" {
+        if roots.is_empty() {
             return Err(ConfigProblem::Tls.into());
         }
+        Self::client_with_roots(roots)
+    }
+
+    fn client_with_roots(roots: rustls::RootCertStore) -> Result<Client> {
         let provider = rustls::crypto::aws_lc_rs::default_provider();
         let tls = rustls::ClientConfig::builder_with_provider(provider.into())
             .with_safe_default_protocol_versions()
             .map_err(|_| ConfigProblem::Tls)?
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let client = Client::builder()
+        Ok(Client::builder()
             .use_preconfigured_tls(tls)
             .no_proxy()
             .no_gzip()
@@ -76,12 +95,7 @@ impl BrenderApi {
             .retry(retry::never())
             .connect_timeout(ANSWER_TIMEOUT)
             .pool_idle_timeout(KEEP_ALIVE)
-            .build()?;
-        Ok(Self {
-            client,
-            config: Arc::new(config),
-            policy: CallPolicy::default(),
-        })
+            .build()?)
     }
 
     #[must_use]
@@ -157,7 +171,19 @@ impl BrenderApi {
                 .insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
         }
         require_safe(request.url(), &self.config.api_url)?;
-        Ok(self.client.execute(request).await?)
+        let client = if self.config.api_url.scheme() == "http" && request.url().scheme() == "https"
+        {
+            self.storage_tls
+                .get_or_try_init(|| async {
+                    tokio::task::spawn_blocking(Self::https_client)
+                        .await
+                        .map_err(std::io::Error::other)?
+                })
+                .await?
+        } else {
+            &self.client
+        };
+        Ok(client.execute(request).await?)
     }
 
     pub(crate) fn for_wait(&self, budget: Duration) -> Self {

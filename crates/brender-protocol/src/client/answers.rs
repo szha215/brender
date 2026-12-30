@@ -242,6 +242,8 @@ pub struct SessionAnswer {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct SessionSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost: Option<WorkCost>,
     pub session_id: SessionId,
     pub project_id: ProjectId,
     pub label: Option<Label>,

@@ -1,12 +1,10 @@
 use std::{
-    env, fs,
-    io::{self, Write},
+    env, fs, io,
     path::{Path, PathBuf},
 };
 
 use brender_client::{ClientConfig, ClientError, ConfigProblem, Overwrite, read_private_key};
 use serde_json::json;
-use tempfile::NamedTempFile;
 
 use crate::{Result, args::Init, output::Report};
 
@@ -21,6 +19,27 @@ fn blender() -> Option<String> {
         )])
         .find(|file| file.is_file())
         .and_then(|file| file.into_os_string().into_string().ok())
+}
+
+fn mcp_command() -> Result<String> {
+    if let Some(path) = env::var_os("PATH") {
+        for dir in env::split_paths(&path) {
+            let file = dir.join(format!("brender{}", env::consts::EXE_SUFFIX));
+            if let Ok(meta) = file.metadata()
+                && meta.is_file()
+            {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if meta.permissions().mode() & 0o111 == 0 {
+                        continue;
+                    }
+                }
+                return Ok("brender".into());
+            }
+        }
+    }
+    absolute(&env::current_exe()?)
 }
 
 fn origin(url: Option<String>) -> Result<String> {
@@ -69,32 +88,6 @@ fn settings(url: &str, target: &str, key_file: Option<&Path>, dest: &Path) -> Re
     Ok(text)
 }
 
-fn write_config(path: &Path, text: &str, overwrite: Overwrite) -> Result<()> {
-    let dir = path.parent().ok_or(ConfigProblem::MissingPath)?;
-    fs::create_dir_all(dir)?;
-    let mut file = NamedTempFile::new_in(dir)?;
-    file.write_all(text.as_bytes())?;
-    file.as_file().sync_all()?;
-    let result = match overwrite {
-        Overwrite::Replace => {
-            match fs::symlink_metadata(path) {
-                Ok(meta) if !meta.is_file() => return Err(ConfigProblem::NotRegular.into()),
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
-                _ => {}
-            }
-            file.persist(path)
-        }
-        Overwrite::Refuse => file.persist_noclobber(path),
-    };
-    match result {
-        Ok(_) => Ok(()),
-        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
-            Err(ClientError::DestinationExists)
-        }
-        Err(e) => Err(e.error.into()),
-    }
-}
-
 pub fn run(init: Init, url: Option<String>, config: Option<String>) -> Result {
     let dest = init
         .output
@@ -104,16 +97,26 @@ pub fn run(init: Init, url: Option<String>, config: Option<String>) -> Result {
     let url = origin(url)?;
     let target = init.default_target.as_deref().unwrap_or("auto");
     let text = settings(&url, target, init.key_file.as_deref(), &dest)?;
+    let command = mcp_command()?;
+    if init.dry_run && !init.force {
+        match fs::symlink_metadata(&dest) {
+            Ok(_) => return Err(ClientError::DestinationExists),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
     if !init.dry_run {
         let mode = if init.force {
             Overwrite::Replace
         } else {
             Overwrite::Refuse
         };
-        write_config(Path::new(&path), &text, mode)?;
+        let dest = Path::new(&path);
+        fs::create_dir_all(dest.parent().ok_or(ConfigProblem::MissingPath)?)?;
+        super::write_file(dest, text.as_bytes(), mode)?;
     }
     let blender = blender();
-    let snippet = json!({"mcpServers":{"brender":{"command":"brender","args":["mcp"],"env":{"BRENDER_CONFIG":path}}}});
+    let snippet = json!({"mcpServers":{"brender":{"command":command,"args":["mcp"],"env":{"BRENDER_CONFIG":path}}}});
     let action = if init.dry_run { "Would write" } else { "Wrote" };
     let detected = blender.as_deref().unwrap_or("not found");
     let auth = if init.key_file.is_none() {

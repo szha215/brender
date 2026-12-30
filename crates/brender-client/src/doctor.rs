@@ -180,6 +180,13 @@ impl BrenderApi {
                             let _ = write!(hint, " is {reason}");
                         }
                     }
+                    if !target.matched_pools.is_empty() {
+                        let _ = write!(
+                            hint,
+                            " ({})",
+                            crate::error::pool_names(&target.matched_pools)
+                        );
+                    }
                     for skipped in target.skipped {
                         let _ = write!(hint, ", skipped {skipped}");
                     }

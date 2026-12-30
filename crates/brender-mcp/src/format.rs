@@ -1,6 +1,6 @@
 use std::{fmt::Write, sync::LazyLock};
 
-use brender_client::{ClientError, StopOutcome, StopWarning};
+use brender_client::{ClientConfig, ClientError, StopOutcome, StopWarning};
 use brender_protocol::{
     client::{CommandAnswer, CommandSummary, LimitLeft, PoolsAnswer, SessionAnswer, SessionState},
     redact::{format_refusal, printable, redact_text},
@@ -81,7 +81,7 @@ fn limit(left: &LimitLeft) -> Value {
     })
 }
 
-pub fn pools(answer: &PoolsAnswer) -> String {
+pub fn pools(answer: &PoolsAnswer, config: &ClientConfig) -> CallToolResult {
     let limits = answer
         .limits_left
         .as_ref()
@@ -103,13 +103,26 @@ pub fn pools(answer: &PoolsAnswer) -> String {
             })
         })
         .collect();
-    json!({
+    let mut targets = serde_json::Map::new();
+    for (name, entries) in &config.targets {
+        let safe = entries
+            .iter()
+            .map(|entry| Value::String(redact_text(entry)));
+        targets.insert(redact_text(name), Value::Array(safe.collect()));
+    }
+    let mut result = json!({
+        "targets":targets,
         "paused": answer.paused,
         "default_pool_order": answer.default_pool_order,
         "limits_left": limits,
         "pools": pools
-    })
-    .to_string()
+    });
+    if let Some(default) = &config.default_target
+        && let Some(fields) = result.as_object_mut()
+    {
+        fields.insert("default_target".into(), Value::String(redact_text(default)));
+    }
+    CallToolResult::success(vec![ContentBlock::text(result.to_string())])
 }
 
 fn normalize_lines(value: &str) -> String {

@@ -5,6 +5,7 @@ use std::{
 
 use brender_client::{ClientError, ErrorClass};
 use brender_protocol::redact::{format_refusal, printable, redact_text};
+use brender_protocol::{client::WorkCost, types::NanoUsd};
 use serde_json::{Value, json};
 
 use crate::{Result, args::Output};
@@ -136,6 +137,34 @@ impl Report {
         }
         report
     }
+}
+
+pub fn usd(value: NanoUsd) -> String {
+    dollars(i128::from(i64::from(value)))
+}
+
+fn dollars(nanos: i128) -> String {
+    const UNIT: i128 = 1_000_000_000;
+    format!("${}.{:09}", nanos / UNIT, nanos % UNIT)
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned()
+}
+
+pub fn cost(value: &WorkCost, active: bool) -> String {
+    let mut text = match value.unsettled_estimate_nano_usd {
+        Some(estimate) => {
+            let total =
+                i128::from(i64::from(value.settled_nano_usd)) + i128::from(i64::from(estimate));
+            format!("{} estimated", dollars(total))
+        }
+        None => format!("{} settled", usd(value.settled_nano_usd)),
+    };
+    if active {
+        use std::fmt::Write;
+        let _ = write!(text, ", {} reserved", usd(value.reserved_nano_usd));
+    }
+    text
 }
 
 pub fn diagnostic(text: &str) {

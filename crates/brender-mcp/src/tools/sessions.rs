@@ -27,8 +27,6 @@ pub(super) struct Start {
     scene_path: Option<String>,
     target: Option<String>,
     pool: Option<PoolId>,
-    #[serde(default)]
-    #[schemars(with = "Provider")]
     provider: Option<Provider>,
     region: Option<Region>,
     gpu: Option<Gpu>,

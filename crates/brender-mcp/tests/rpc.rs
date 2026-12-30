@@ -44,9 +44,23 @@ struct Rpc {
 
 impl Rpc {
     async fn open() -> Test<Self> {
+        Self::configured(None).await
+    }
+
+    async fn configured(default_target: Option<String>) -> Test<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let url = format!("http://{}", listener.local_addr()?);
         let mut config = ClientConfig::new(&url, &key())?;
+        if default_target.is_some() {
+            config
+                .targets
+                .insert("api_key".into(), vec!["gcp/l4".into()]);
+            config.targets.insert(
+                key(),
+                vec![key(), "https://example.invalid/signed-secret".into()],
+            );
+        }
+        config.default_target = default_target;
         config
             .targets
             .insert("draw".into(), vec!["mac-1".into(), "gcp/l4".into()]);
@@ -249,8 +263,12 @@ async fn live_inventory_and_instructions_fit_the_v4_budget() -> Test {
         .pointer("/tools/1/inputSchema/properties")
         .ok_or("missing start schema")?;
     assert_eq!(
+        start.pointer("/provider/type"),
+        Some(&json!(["string", "null"]))
+    );
+    assert_eq!(
         start.pointer("/provider/enum"),
-        Some(&json!(["local", "gcp", "aws"]))
+        Some(&json!(["local", "gcp", "aws", null]))
     );
     assert_eq!(start.pointer("/minutes/minimum"), Some(&json!(1)));
     assert_eq!(

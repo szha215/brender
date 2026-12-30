@@ -15,7 +15,7 @@ fn job(state: &str) -> Value {
     json!({
         "job_id": JOB,"project_id":workspace, "state":state, "pool":"east", "scene_sha256":HASH, "format":"png",
         "image":image(), "frames":{"total":1,"done":i32::from(state=="succeeded"),"failed":0,"skipped":0},
-        "cost":{"settled_nano_usd":0,"reserved_nano_usd":0},
+        "cost":{"settled_nano_usd":53_000_000,"reserved_nano_usd":17_000_000},
         "created_at":TIME, "cursor":"next", "files_until":TIME
     })
 }
@@ -420,5 +420,107 @@ async fn interrupting_a_pending_wait_returns_shell_interrupt_status() -> Test {
     let output = finish(child, 130).await?;
     assert!(std::str::from_utf8(&output.stderr)?.contains("interrupted"));
     drop(pending);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stored_hash_skips_transfer_but_a_local_file_named_like_a_hash_wins() -> Test {
+    let server = Server::new().await?;
+    let child = server.start(&["submit", HASH, "--wait"])?;
+    let submit = server.accept("POST /v1/jobs").await?;
+    assert_eq!(submit.json()?.get("scene_sha256"), Some(&json!(HASH)));
+    submit.answer(201, job("queued")).await?;
+    let route = format!("GET /v1/jobs/{JOB}?wait_seconds=25");
+    server.reply(&route, job("running")).await?;
+    server
+        .reply(&format!("{route}&cursor=next"), job("running"))
+        .await?;
+    server
+        .reply(&format!("{route}&cursor=next"), job("succeeded"))
+        .await?;
+    let output = finish(child, 0).await?;
+    let progress = std::str::from_utf8(&output.stderr)?;
+    assert!(progress.contains("Using stored scene bebad1fc32a1"));
+    assert!(!progress.contains("Uploading scene"));
+    assert!(progress.contains("waiting\nrunning 0/1 frames"));
+    assert_eq!(progress.matches("running").count(), 1);
+    let text = std::str::from_utf8(&output.stdout)?;
+    assert!(text.contains("$0.053") && !text.contains("reserved"));
+
+    let path = "a".repeat(64);
+    fs::write(server.root.path().join(&path), b"BLENDER")?;
+    let child = server.start(&["submit", &path])?;
+    upload(&server).await?;
+    let submit = server.accept("POST /v1/jobs").await?;
+    assert_eq!(submit.json()?.get("scene_sha256"), Some(&json!(HASH)));
+    submit.answer(201, job("queued")).await?;
+    assert!(std::str::from_utf8(&finish(child, 0).await?.stderr)?.contains("Uploading scene"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dangling_scene_link_named_like_a_hash_is_a_local_file_error() -> Test {
+    let server = Server::new().await?;
+    std::os::unix::fs::symlink("missing.blend", server.root.path().join(HASH))?;
+    let child = server.start(&["submit", HASH])?;
+    drop(server.listener);
+    let output = finish(child, 1).await?;
+    let error = std::str::from_utf8(&output.stderr)?;
+    assert!(error.contains("file operation failed (entity not found)"));
+    assert!(!error.contains("stored"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn running_cost_includes_unsettled_work_and_download_shows_settled_cost() -> Test {
+    let server = Server::new().await?;
+    let child = server.start(&["status", JOB])?;
+    let mut running = job("running");
+    running
+        .get_mut("cost")
+        .and_then(Value::as_object_mut)
+        .ok_or("cost")?
+        .insert("unsettled_estimate_nano_usd".into(), json!(7_000_000));
+    server
+        .reply(&format!("GET /v1/jobs/{JOB}"), running)
+        .await?;
+    let output = finish(child, 0).await?;
+    let text = std::str::from_utf8(&output.stdout)?;
+    assert!(text.contains("$0.06 estimated") && text.contains("$0.017 reserved"));
+    let child = server.start(&["download", JOB, "--to", "out"])?;
+    download(&server, b"abc").await?;
+    let output = finish(child, 0).await?;
+    assert!(std::str::from_utf8(&output.stdout)?.contains("$0.053 settled"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn deduplicated_file_skips_upload_progress_and_respects_output_modes() -> Test {
+    let server = Server::new().await?;
+    fs::write(server.root.path().join("scene.blend"), b"BLENDER")?;
+    for flag in [None, Some("--json"), Some("--quiet")] {
+        let mut args = vec!["submit", "scene.blend", "--wait"];
+        args.extend(flag);
+        let child = server.start(&args)?;
+        server
+            .reply("POST /v1/scenes", json!({"state":"ready","sha256":HASH}))
+            .await?;
+        server.reply("POST /v1/jobs", job("queued")).await?;
+        server
+            .reply(
+                &format!("GET /v1/jobs/{JOB}?wait_seconds=25"),
+                job("succeeded"),
+            )
+            .await?;
+        let output = finish(child, 0).await?;
+        let progress = std::str::from_utf8(&output.stderr)?;
+        if flag.is_none() {
+            assert!(progress.contains("Scene already stored (reusing bebad1fc32a1)"));
+            assert!(!progress.contains("Uploading scene"));
+        } else {
+            assert_eq!(progress, format!("{JOB}\n"));
+        }
+    }
     Ok(())
 }

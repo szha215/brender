@@ -59,7 +59,7 @@ fn inventory() -> Vec<Tool> {
     vec![
         tool::<Empty>(
             "pool_info",
-            "Pool availability, GPU, hourly USD, routing order and spending limits.",
+            "Pools, GPUs, hourly USD, priority, limits and target presets.",
         ),
         tool::<sessions::Start>(
             "start_session",
@@ -134,7 +134,7 @@ impl Server {
                 "pool_info" => {
                     let Empty {} = parse(args)?;
                     let pools = self.api.list_pools().await.map_err(format::error)?;
-                    Ok(format::text(format::pools(&pools)))
+                    Ok(format::pools(&pools, &self.config))
                 }
                 "execute_blender_code" => self.run(parse(args)?, ctx).await,
                 "save_session" => self.save(parse(args)?, ctx).await,

@@ -310,7 +310,7 @@ async fn init_dry_run_private_key_and_atomic_replacement() -> Test {
     assert_eq!(
         dry.pointer("/mcp/mcpServers/brender"),
         Some(&json!({
-            "command":"brender", "args":["mcp"], "env":{"BRENDER_CONFIG":path}
+            "command":env!("CARGO_BIN_EXE_brender"), "args":["mcp"], "env":{"BRENDER_CONFIG":path}
         }))
     );
     assert!(!root.path().join("config").exists());
@@ -323,6 +323,10 @@ async fn init_dry_run_private_key_and_atomic_replacement() -> Test {
     })?;
     assert_eq!(config.default_target.as_deref(), Some("auto"));
     let before = fs::read(&path)?;
+    let dry = finish(start(&["--dry-run"])?, 1).await?;
+    assert!(std::str::from_utf8(&dry.stderr)?.contains("destination exists"));
+    let forced = finish(start(&["--dry-run", "--force"])?, 0).await?;
+    assert!(std::str::from_utf8(&forced.stdout)?.contains("Would write"));
     let refusal = finish(start(&["--default-target", "west"])?, 1).await?;
     assert!(std::str::from_utf8(&refusal.stderr)?.contains("destination exists"));
     assert_eq!(fs::read(&path)?, before);
@@ -437,5 +441,132 @@ async fn empty_api_override_uses_legacy_url_in_init() -> Test {
         result(dry, 0).await?.get("api_url"),
         Some(&json!("https://example.com"))
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn help_groups_global_flags_and_only_advertises_supported_mcp_options() -> Test {
+    for command in [
+        vec!["submit", "--help"],
+        vec!["session", "start", "--help"],
+        vec!["mcp", "--help"],
+    ] {
+        let help = finish(cli().args(&command).spawn()?, 0).await?;
+        let text = std::str::from_utf8(&help.stdout)?;
+        let (local, global) = text
+            .split_once("Global Options:")
+            .ok_or("no global heading")?;
+        assert!(global.contains("--config") && global.contains("--api-url"));
+        let mcp = command.contains(&"mcp");
+        for flag in ["--json", "--compact", "--quiet", "-q,"] {
+            assert_eq!(text.contains(flag), !mcp);
+            assert_eq!(global.contains(flag), !mcp);
+        }
+        if !mcp {
+            assert!(local.contains("Packed .blend file or stored scene SHA-256"));
+            assert!(
+                local.contains("--on")
+                    && local.contains("provider/GPU")
+                    && local.contains("gcp/l4")
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pools_print_remaining_budgets_without_rounding_away_small_balances() -> Test {
+    let server = Server::new().await?;
+    let child = server.start(&["pools"])?;
+    let mut data = pools();
+    data.as_object_mut().ok_or("pools")?.insert(
+        "limits_left".into(),
+        json!({
+            "day":{"limit_nano_usd":1_000_000_000,"left_nano_usd":17_000_000,"next_at":TIME},
+            "month":{"limit_nano_usd":10_000_000_000_i64,"left_nano_usd":1,"next_at":TIME}
+        }),
+    );
+    server.reply("GET /v1/pools", data).await?;
+    let output = finish(child, 0).await?;
+    assert!(
+        std::str::from_utf8(&output.stdout)?
+            .contains("Budget left: $0.017/$1 day, $0.000000001/$10 month")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn doctor_shows_every_usable_pool_for_a_filter_preset() -> Test {
+    let server = Server::new().await?;
+    fs::write(
+        server.root.path().join("brender.toml"),
+        "[targets]\ndraw = 'gcp/l4'\n",
+    )?;
+    let child = server.start(&["doctor", "--config", "brender.toml"])?;
+    server
+        .reply(
+            "GET /v1/health",
+            json!({"version":"1","worker_protocols":[4]}),
+        )
+        .await?;
+    let mut data = pools();
+    *data.pointer_mut("/pools/0/gpu").ok_or("gpu")? = json!("l4");
+    let mut offline = data.pointer("/pools/0").ok_or("pool")?.clone();
+    *offline.get_mut("status").ok_or("status")? = json!("offline");
+    *offline.get_mut("pool").ok_or("pool")? = json!("south");
+    data.get_mut("pools")
+        .and_then(Value::as_array_mut)
+        .ok_or("pools")?
+        .push(offline);
+    server.reply("GET /v1/pools", data).await?;
+    let output = finish(child, 0).await?;
+    assert!(std::str::from_utf8(&output.stdout)?.contains("draw -> gcp/l4 (west, east)"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_trust_store_is_checked_at_https_startup_or_first_https_transfer() -> Test {
+    let server = Server::new().await?;
+    let mut command = cli();
+    command
+        .env("SSL_CERT_FILE", server.root.path().join("missing.pem"))
+        .env("BRENDER_API_URL", "https://example.invalid")
+        .args(["doctor", "--offline"]);
+    let out = finish(command.spawn()?, 3).await?;
+    assert!(std::str::from_utf8(&out.stdout)?.contains("TLS trust roots"));
+    let child = cli()
+        .env("SSL_CERT_FILE", server.root.path().join("missing.pem"))
+        .env("BRENDER_API_URL", &server.url)
+        .current_dir(server.root.path())
+        .args(["scene", "download", HASH, "--to", "out.blend"])
+        .spawn()?;
+    server
+        .reply(
+            &format!("GET /v1/scenes/{HASH}"),
+            json!({"state":"ready","sha256":HASH,
+        "download":{"url":"https://127.0.0.1:1/download","size":3,"md5":ABC}}),
+        )
+        .await?;
+    let out = finish(child, 3).await?;
+    assert!(std::str::from_utf8(&out.stderr)?.contains("TLS trust roots"));
+    assert!(!server.root.path().join("out.blend").try_exists()?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn loopback_http_does_not_read_the_system_certificate_file() -> Test {
+    let server = Server::new().await?;
+    let mut child = cli()
+        .env("SSL_CERT_FILE", "/dev/stdin")
+        .env("BRENDER_API_URL", &server.url)
+        .stdin(Stdio::piped())
+        .arg("pools")
+        .spawn()?;
+    let unread = child.stdin.take().ok_or("missing pipe")?;
+    server.reply("GET /v1/pools", pools()).await?;
+    let out = finish(child, 0).await?;
+    drop(unread);
+    assert!(std::str::from_utf8(&out.stdout)?.contains("Default order: east, west"));
     Ok(())
 }

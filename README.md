@@ -33,15 +33,18 @@ Use `brender doctor --offline` to check configuration without contacting the ser
 
 ### Choose a pool
 
-Use `--on` with a pool ID or a preset. To define a preset, edit the existing
-`default_target` line and add a `[targets]` table to the config. Use selectors
-from `brender pools` and keep the service and key settings above the table.
+Use `--on` with a preset, pool ID, provider, GPU, `provider/GPU` (such as
+`gcp/l4`) or `provider/region/GPU`. Check `brender pools` for available names.
+To define presets, edit `default_target` and add a `[targets]` table below the
+service and key settings. Each preset accepts a string or an ordered array
+of strings. Run `brender doctor` to see which pools match.
 
 ```toml
 default_target = "draw"
 
 [targets]
 draw = ["mac-1", "gcp/l4"]
+final = "pro6000"
 ```
 
 `--on draw` tries the entries in order. If `mac-1` is offline, disabled or
@@ -58,6 +61,10 @@ waits for completion and downloads verified frames.
 ```sh
 brender submit scene.blend --frames 1-24 --on draw --wait --to ./frames
 ```
+
+For both `brender submit` and `brender session start`, you can replace the
+packed file path with a stored scene SHA-256 (64 lowercase hex digits).
+A local file with that name takes precedence.
 
 Omit both `--wait` and `--to` to return after submission. Use the printed job
 ID as `$JOB` to manage the job. Choose the command you need.
@@ -79,8 +86,9 @@ Retry requests unfinished frames with the original placement unless overridden.
 brender session start scene.blend --on draw --minutes 30
 ```
 
-Set `$SESSION` to the returned ID. Use the latest generation from `status`
-for runs and saves (initially 1).
+Use `brender session list` or `brender session status` without an ID to see
+open sessions, their pools, states and costs. Set `$SESSION` to a session ID.
+Use the latest generation from `status` for runs and saves (initially 1).
 
 ```sh
 brender session status "$SESSION"
@@ -98,6 +106,12 @@ brender scene download "$HASH" --to ./saved.blend
 ```
 
 ### Connect an MCP agent
+
+The CLI handles interactive sessions and batch jobs (`submit`, `wait`,
+`status`, `download`, `retry` and `cancel`). `brender mcp` exposes six
+interactive tools — `pool_info`, `start_session`, `execute_blender_code`,
+`session_status`, `save_session` and `stop_session`. Use `pool_info` to
+discover available pools, configured presets and the default target.
 
 Add the snippet from `brender init` to the agent's MCP configuration. With the
 default config, use the example below. If `brender` is missing from the agent's
@@ -163,6 +177,27 @@ After an end it allows at least 60 seconds to check command history.
 `StopOutcome::EndedUnverified` preserves the terminal session if that check
 fails. Only started runs after the last confirmed save count as lost changes.
 Check warnings for incomplete saves and missing packed assets.
+
+## Benchmarks
+
+We compared the compiled Rust CLI and MCP binary with the Python reference
+on a 16-core Apple Silicon Mac running macOS and Blender 5.3.1 with Metal.
+Paired timings show p50 / p95. Cold starts and idle memory use 25 samples each.
+
+| Measure | Python reference | Rust | Change |
+| --- | ---: | ---: | ---: |
+| CLI + MCP disk space | 251.9 MB (`.venv`) | **12.7 MB** (one binary) | 19.9× smaller |
+| Cold `brender --help` | 174.9 / 529.8 ms | **6.4 / 7.6 ms** | 27.5× faster p50 |
+| Cold `brender doctor --json` | 545.0 / 1,451.4 ms | **96.5 / 108.5 ms** | 5.6× faster p50 |
+| Cold MCP `initialize` + `tools/list` | 387.0 / 977.9 ms | **101.9 / 113.9 ms** | 3.8× faster p50 |
+| Idle MCP physical memory (p50) | 71.3 MB | **13.5 MB** | 5.3× less RAM |
+| Active MCP turn overhead (15 Metal calls) | 63.2 / 525.3 ms | **11.2 / 30.1 ms** | 5.6× faster p50, 17.5× faster p95 |
+| Large 3-frame signed-URL preview overhead | 281.1 ms | **30.1 ms** | 9.4× faster |
+| 24-frame download (30.6 MB, 4 parallel transfers) | 312.4 ms (98.0 MB/s) | **239.9 ms (127.6 MB/s)** | 1.3× throughput |
+| Compact MCP schema + instructions (tools array / full result) | 4,069 chars | **3,966 / 3,976 chars** | 103 / 93 fewer chars |
+
+Local host and Blender startup account for most of the time to open a
+session (about 3.0 s warm or 7.4 s cold).
 
 ## Architecture
 

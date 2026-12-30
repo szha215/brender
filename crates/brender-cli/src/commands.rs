@@ -1,7 +1,14 @@
-use std::{io, time::Duration};
+use std::{
+    fs,
+    io::{self, Write},
+    path::Path,
+    time::Duration,
+};
+use tempfile::NamedTempFile;
 
 use brender_client::{
-    BrenderApi, CallPolicy, ClientConfig, ClientError, Placement, PlacementDefault, Retry,
+    BrenderApi, CallPolicy, ClientConfig, ClientError, ConfigProblem, Overwrite, Placement,
+    PlacementDefault, Retry,
 };
 use brender_protocol::types::OperationId;
 
@@ -18,6 +25,31 @@ pub mod scenes;
 pub mod sessions;
 
 const WAIT_BUDGET: Duration = Duration::from_hours(24);
+
+fn write_file(path: &Path, bytes: &[u8], overwrite: Overwrite) -> Result<()> {
+    let dir = path.parent().ok_or(ConfigProblem::MissingPath)?;
+    let mut file = NamedTempFile::new_in(dir)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    let result = match overwrite {
+        Overwrite::Replace => {
+            match fs::symlink_metadata(path) {
+                Ok(meta) if !meta.is_file() => return Err(ConfigProblem::NotRegular.into()),
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+            file.persist(path)
+        }
+        Overwrite::Refuse => file.persist_noclobber(path),
+    };
+    match result {
+        Ok(_) => Ok(()),
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
+            Err(ClientError::DestinationExists)
+        }
+        Err(e) => Err(e.error.into()),
+    }
+}
 
 fn mutation_api(api: &BrenderApi) -> BrenderApi {
     api.with_policy(CallPolicy {

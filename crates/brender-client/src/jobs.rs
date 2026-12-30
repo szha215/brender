@@ -77,6 +77,15 @@ impl BrenderApi {
         id: &JobId,
         budget: Duration,
     ) -> Result<WaitOutcome<JobAnswer>> {
+        self.wait_for_job_with_progress(id, budget, |_| {}).await
+    }
+
+    pub async fn wait_for_job_with_progress(
+        &self,
+        id: &JobId,
+        budget: Duration,
+        mut progress: impl FnMut(&JobAnswer),
+    ) -> Result<WaitOutcome<JobAnswer>> {
         let start = Instant::now();
         let mut latest: Option<JobAnswer> = None;
         loop {
@@ -98,6 +107,7 @@ impl BrenderApi {
             if job.state.ended() {
                 return Ok(WaitOutcome::Finished(job));
             }
+            progress(&job);
             latest = Some(job);
         }
     }

@@ -31,12 +31,22 @@ pub(super) fn session(state: &str) -> Value {
 
 #[tokio::test]
 async fn pool_info_is_compact_and_discards_sensitive_fields() -> Test {
-    let mut rpc = Rpc::open().await?;
+    let mut rpc = Rpc::configured(Some("draw".into())).await?;
     rpc.call("pool_info", json!({})).await?;
     rpc.accept("GET /v1/pools").await?.json(pools()).await?;
     let (text, _) = rpc.success().await?;
     let value: Value = serde_json::from_str(&text)?;
     assert_eq!(value.to_string(), text);
+    assert_eq!(value.pointer("/targets/api_key"), Some(&json!(["gcp/l4"])));
+    assert_eq!(
+        value.pointer("/targets/[redacted]"),
+        Some(&json!(["[redacted]", "[redacted]"]))
+    );
+    assert_eq!(value.get("default_target"), Some(&json!("draw")));
+    assert_eq!(
+        value.pointer("/targets/draw"),
+        Some(&json!(["mac-1", "gcp/l4"]))
+    );
     assert_eq!(value.pointer("/pools/1/usd_per_hour"), Some(&json!(1.8)));
     assert_eq!(value.pointer("/pools/1/status"), Some(&json!("ready")));
     assert_eq!(

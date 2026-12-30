@@ -38,6 +38,7 @@ impl fmt::Display for SkippedEntry {
 pub struct ResolvedTarget {
     pub placement: Placement,
     pub selected_entry: String,
+    pub matched_pools: Vec<PoolId>,
     pub skipped: Vec<SkippedEntry>,
 }
 
@@ -68,7 +69,7 @@ enum Selection {
 }
 
 enum Entry {
-    Usable(Placement),
+    Usable(Placement, Vec<PoolId>),
     Skip(SkipReason),
 }
 
@@ -120,10 +121,10 @@ impl ClientConfig {
                     entry: entry.into(),
                     reason,
                 }),
-                Entry::Usable(placement) => selected = Some((entry, placement)),
+                Entry::Usable(placement, pools) => selected = Some((entry, placement, pools)),
             }
         }
-        let Some((entry, placement)) = selected else {
+        let Some((entry, placement, matched_pools)) = selected else {
             return Err(ClientError::NoUsablePool {
                 selector: selector.into(),
                 skipped,
@@ -132,6 +133,7 @@ impl ClientConfig {
         Ok(ResolvedTarget {
             placement,
             selected_entry: entry.into(),
+            matched_pools,
             skipped,
         })
     }
@@ -143,7 +145,7 @@ impl ClientConfig {
         selection: Selection,
     ) -> Result<Entry> {
         if selector == "auto" {
-            return Ok(Entry::Usable(Placement::Auto));
+            return Ok(Entry::Usable(Placement::Auto, Vec::new()));
         }
         if let Some(pool) = pools.iter().find(|p| p.pool.as_ref() == selector) {
             if selection == Selection::Preset
@@ -151,7 +153,10 @@ impl ClientConfig {
             {
                 return Ok(Entry::Skip(reason));
             }
-            return Ok(Entry::Usable(Placement::Pool(pool.pool.clone())));
+            return Ok(Entry::Usable(
+                Placement::Pool(pool.pool.clone()),
+                Vec::new(),
+            ));
         }
         let unknown = || ClientError::UnknownTarget {
             selector: selector.into(),
@@ -169,9 +174,10 @@ impl ClientConfig {
         }
         match usable.as_slice() {
             [] => skipped.map(Entry::Skip).ok_or_else(unknown),
-            [pool] if skipped.is_none() || filter.gpu.is_some() => {
-                Ok(Entry::Usable(Placement::Pool(pool.pool.clone())))
-            }
+            [pool] if skipped.is_none() || filter.gpu.is_some() => Ok(Entry::Usable(
+                Placement::Pool(pool.pool.clone()),
+                Vec::new(),
+            )),
             [pool, rest @ ..] => {
                 if rest
                     .iter()
@@ -184,7 +190,9 @@ impl ClientConfig {
                 }
                 let gpu = Gpu::try_from(pool.gpu.as_str()).map_err(|_| ClientError::Json)?;
                 Placement::filter(Some(pool.provider), filter.region, Some(gpu))
-                    .map(Entry::Usable)
+                    .map(|placement| {
+                        Entry::Usable(placement, usable.iter().map(|p| p.pool.clone()).collect())
+                    })
                     .ok_or(ClientError::InvalidRequest)
             }
         }

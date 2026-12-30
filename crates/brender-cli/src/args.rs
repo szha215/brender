@@ -16,6 +16,7 @@ use crate::frames::Frames;
 #[derive(Parser)]
 #[command(
     version,
+    next_help_heading = "Global Options",
     about = "Send Blender scenes to a render service and fetch the frames",
     after_help = "Set BRENDER_API_URL and BRENDER_API_KEY or BRENDER_API_KEY_FILE.\nExit codes: 0 success, 1 failed or refused, 2 unavailable or timed out, 3 usage, configuration or authentication, 5 outcome unknown, 130 interrupted, 143 terminated (MCP on Unix)."
 )]
@@ -46,10 +47,17 @@ pub struct Output {
 
 #[derive(Subcommand)]
 pub enum Command {
-    #[command(about = "Serve MCP over stdin and stdout")]
+    #[command(about = "Serve MCP over stdin and stdout", defer(mcp_help))]
     Mcp,
     #[command(flatten)]
     Client(Box<ClientCommand>),
+}
+
+fn mcp_help(command: clap::Command) -> clap::Command {
+    command.mut_args(|arg| match arg.get_id().as_str() {
+        "json" | "compact" | "quiet" => arg.hide(true),
+        _ => arg,
+    })
 }
 
 #[derive(Subcommand)]
@@ -90,7 +98,7 @@ pub struct Init {
 
 #[derive(Subcommand)]
 pub enum Job {
-    #[command(about = "Upload a packed .blend and render frames")]
+    #[command(about = "Render frames from a packed or stored scene")]
     Submit(Submit),
     #[command(about = "Inspect a job")]
     Status { job_id: JobId },
@@ -128,6 +136,7 @@ pub enum Job {
 
 #[derive(Args)]
 pub struct Submit {
+    #[arg(help = "Packed .blend file or stored scene SHA-256")]
     pub scene: PathBuf,
     #[command(flatten)]
     pub create: Create,
@@ -177,7 +186,7 @@ pub struct Create {
 
 #[derive(Args)]
 pub struct Target {
-    #[arg(long, conflicts_with_all = ["pool", "provider", "region", "gpu", "auto"], help = "Preset, pool, provider, GPU or provider/region/GPU")]
+    #[arg(long, conflicts_with_all = ["pool", "provider", "region", "gpu", "auto"], help = "Preset, pool, provider, GPU, provider/GPU (gcp/l4) or provider/region/GPU")]
     pub on: Option<String>,
     #[arg(long, conflicts_with_all = ["provider", "region", "gpu", "auto"], help = "Exact pool ID")]
     pub pool: Option<PoolId>,
@@ -209,7 +218,7 @@ pub enum Scene {
 
 #[derive(Subcommand)]
 pub enum Session {
-    #[command(about = "Open a packed .blend in a new session")]
+    #[command(about = "Open a packed or stored scene in a new session")]
     Start(Start),
     #[command(about = "Run Python and optionally render a preview")]
     Run(Run),
@@ -232,8 +241,10 @@ pub enum Session {
         #[arg(long, value_name = "DIR", value_parser = utf8_path, help = "Picture directory (defaults to the session ID)")]
         to: Option<PathBuf>,
     },
-    #[command(about = "Inspect a session and its generation")]
-    Status { session_id: SessionId },
+    #[command(about = "List open sessions")]
+    List,
+    #[command(about = "Inspect a session or list open sessions")]
+    Status { session_id: Option<SessionId> },
     #[command(about = "Stop a session and optionally fetch its last save")]
     Stop {
         session_id: SessionId,
@@ -250,6 +261,7 @@ pub enum Session {
 
 #[derive(Args)]
 pub struct Start {
+    #[arg(help = "Packed .blend file or stored scene SHA-256")]
     pub scene: PathBuf,
     #[command(flatten)]
     pub create: Create,

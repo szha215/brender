@@ -35,7 +35,7 @@ pub enum ConfigProblem {
     Tls,
 }
 
-fn pool_names(ids: &[PoolId]) -> String {
+pub(crate) fn pool_names(ids: &[PoolId]) -> String {
     ids.iter().map(AsRef::as_ref).collect::<Vec<_>>().join(", ")
 }
 

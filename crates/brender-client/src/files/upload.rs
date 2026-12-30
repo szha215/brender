@@ -78,6 +78,15 @@ impl BrenderApi {
     }
 
     pub async fn upload_scene(&self, path: &Path) -> Result<SceneAnswer> {
+        self.upload_scene_with_progress(path, || {}).await
+    }
+
+    pub async fn upload_scene_with_progress(
+        &self,
+        path: &Path,
+        started: impl FnOnce(),
+    ) -> Result<SceneAnswer> {
+        let mut started = Some(started);
         let mut file = File::open(path).await?;
         let request = describe(&mut file).await?;
         let mut retries = TransferRetry::new();
@@ -91,6 +100,9 @@ impl BrenderApi {
             };
             if scene.sha256 != request.sha256 || scene.state != SceneState::Uploading {
                 return Err(ClientError::IntegrityMismatch);
+            }
+            if let Some(notify) = started.take() {
+                notify();
             }
             let broken = match self.put(upload, &mut file, i64::from(request.size)).await {
                 Ok(status) if status.is_success() || status == StatusCode::PRECONDITION_FAILED => {
