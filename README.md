@@ -2,15 +2,18 @@
 
 `brender` sends packed Blender scenes to a GPU render service. Render a batch of
 frames, or open an interactive session to run Python, preview changes and save a
-new scene. One native binary provides the CLI and the Model Context Protocol
-(MCP) server. Both use the same configuration and HTTP client.
+new scene. One native binary provides the CLI, the Model Context Protocol (MCP)
+server, a local SQLite render server (`brender up`, `brender server`,
+`brender admin`), the Metal host (`brender host`), and the worker
+(`brender worker`). The CLI and MCP server share the same configuration and
+HTTP client.
 
 ## Quick start
 
-You need Rust with rustup, a running service that supports
-[Client HTTP v1](docs/protocol-boundaries.md) and an API key. This repository
-includes the client and [protocol test vectors](contracts/v4/README.md).
-The render service runs separately.
+You need Rust with rustup, an API key, and either a local server started with
+`brender up` or a remote service that supports
+[Client HTTP v1](docs/protocol-boundaries.md). See the
+[protocol test vectors](contracts/v4/README.md) for the wire contract.
 
 ### Build and connect
 
@@ -105,15 +108,21 @@ other presets. If a selector is ambiguous, choose one of the reported pool IDs.
 ### Render a batch
 
 Pack external assets into the scene first. This submits frames 1 through 24,
-waits for completion and downloads verified frames.
+waits for completion and downloads verified frames. Use `--format` to choose
+`png` (the default, lossless with opaque-alpha stripping), `jpg`, `webp`, or
+`exr`.
 
 ```sh
-brender submit scene.blend --frames 1-24 --on draw --wait --to ./frames
+brender submit scene.blend --frames 1-24 --format webp --on draw --wait --to ./frames
 ```
 
 For both `brender submit` and `brender session start`, you can replace the
 packed file path with a stored scene SHA-256 (64 lowercase hex digits).
-A local file with that name takes precedence.
+A local file with that name takes precedence. Against local servers, scene
+uploads automatically deduplicate and transfer only changed content-defined
+chunks with Zstd compression, falling back automatically to whole-file upload
+on servers without chunk endpoints. Compressible downloads and large JSON
+replies use transparent Zstd encoding.
 
 Omit both `--wait` and `--to` to return after submission. Use the printed job
 ID as `$JOB` to manage the job. Choose the command you need.
@@ -131,17 +140,22 @@ Retry requests unfinished frames with the original placement unless overridden.
 
 ### Work in a live session
 
+Start a session from a packed scene, or pass `--blank` to open a built-in empty
+Cycles scene without a local `.blend` file.
+
 ```sh
 brender session start scene.blend --on draw --minutes 30
+brender session start --blank --on draw --minutes 30
 ```
 
 Use `brender session list` or `brender session status` without an ID to see
 open sessions, their pools, states and costs. Set `$SESSION` to a session ID.
 Use the latest generation from `status` for runs and saves (initially 1).
+Add `--format png|jpg|webp` with `--render` to pick the preview image format.
 
 ```sh
 brender session status "$SESSION"
-brender session run "$SESSION" --generation 1 --code 'print(bpy.context.scene.name)' --render 1 --to ./preview
+brender session run "$SESSION" --generation 1 --code 'print(bpy.context.scene.name)' --render 1 --format webp --to ./preview
 brender session save "$SESSION" --generation 1
 brender session stop "$SESSION" --download-to ./final.blend
 ```
@@ -160,7 +174,11 @@ The CLI handles interactive sessions and batch jobs (`submit`, `wait`,
 `status`, `download`, `retry` and `cancel`). `brender mcp` exposes six
 interactive tools — `pool_info`, `start_session`, `execute_blender_code`,
 `session_status`, `save_session` and `stop_session`. Use `pool_info` to
-discover available pools, configured presets and the default target.
+discover available pools, configured presets and the default target. Pass
+`scene="blank"` to `start_session` to open the built-in empty Cycles scene
+without a local `.blend` file. On `execute_blender_code`, pass `format`
+(`png`, `jpg` or `webp`) and `download_to` (with optional `overwrite`) to
+inspect and save verified renders directly to disk.
 
 Add the snippet from `brender init` to the agent's MCP configuration. With the
 default config, use the example below. If `brender` is missing from the agent's
@@ -229,24 +247,44 @@ Check warnings for incomplete saves and missing packed assets.
 
 ## Benchmarks
 
-We compared the compiled Rust CLI and MCP binary with the Python reference
-on a 16-core Apple Silicon Mac running macOS and Blender 5.3.1 with Metal.
-Paired timings show p50 / p95. Cold starts and idle memory use 25 samples each.
+We compared the full single-binary Rust stack (server, Metal host, worker, CLI
+and MCP) against a Python reference implementation on a 16-core Apple Silicon
+Mac running macOS and Blender 5.3.1 with Metal. Paired timings show p50 / p95.
+Cold starts and idle memory use 25 trials each.
+
+### Full-stack runtime and latency
 
 | Measure | Python reference | Rust | Change |
 | --- | ---: | ---: | ---: |
-| CLI + MCP disk space | 251.9 MB (`.venv`) | **12.7 MB** (one binary) | 19.9× smaller |
-| Cold `brender --help` | 174.9 / 529.8 ms | **6.4 / 7.6 ms** | 27.5× faster p50 |
-| Cold `brender doctor --json` | 545.0 / 1,451.4 ms | **96.5 / 108.5 ms** | 5.6× faster p50 |
-| Cold MCP `initialize` + `tools/list` | 387.0 / 977.9 ms | **101.9 / 113.9 ms** | 3.8× faster p50 |
-| Idle MCP physical memory (p50) | 71.3 MB | **13.5 MB** | 5.3× less RAM |
-| Active MCP turn overhead (15 Metal calls) | 63.2 / 525.3 ms | **11.2 / 30.1 ms** | 5.6× faster p50, 17.5× faster p95 |
-| Large 3-frame signed-URL preview overhead | 281.1 ms | **30.1 ms** | 9.4× faster |
-| 24-frame download (30.6 MB, 4 parallel transfers) | 312.4 ms (98.0 MB/s) | **239.9 ms (127.6 MB/s)** | 1.3× throughput |
-| Compact MCP schema + instructions (tools array / full result) | 4,069 chars | **3,966 / 3,976 chars** | 103 / 93 fewer chars |
+| Runtime disk footprint | 251.9 MB (`.venv`) | **18.7 MB** (one binary) | 13.5× smaller |
+| Cold `brender --help` | 174.9 / 529.8 ms | **6.8 / 7.6 ms** | 25.6× faster p50 |
+| Cold `brender pools --json` | 195.8 / 539.2 ms | **6.6 / 7.7 ms** | 29.5× faster p50 |
+| Cold `brender doctor --json` | 545.0 / 1,451.4 ms | **6.7 / 8.4 ms** | 81.2× faster p50 |
+| Cold MCP `initialize` + `tools/list` | 387.0 / 977.9 ms | **8.9 / 16.4 ms** | 43.3× faster p50 |
+| Idle non-Blender stack physical memory (`server` + `host` + `mcp`, p50) | 193.5 MB | **18.6 MB** | 10.4× less RAM |
+| Active non-Blender stack physical memory (`+worker`, p50) | 231.7 MB | **35.8 MB** | 6.5× less RAM |
+| Interactive mutation turn overhead (p50 / p95) | 42.4 / 525.3 ms | **4.4 / 7.2 ms** | 9.5× faster p50, 72.6× faster p95 |
+| Interactive overall turn overhead (13 Metal commands) | 63.2 / 525.3 ms | **11.7 / 34.1 ms** | 5.4× faster p50, 15.4× faster p95 |
+| 24-frame 720p lossless PNG batch download (4 parallel transfers) | 312.4 ms (30.6 MB, 98.0 MB/s) | **134.8 ms (26.3 MB, 195.1 MB/s)** | 2.3× faster, 14.1% smaller PNG |
+| Compact MCP schema + instructions (tools array / full result) | 4,069 chars | **4,022 / 4,032 chars** | 47 / 37 fewer chars |
 
-Local host and Blender startup account for most of the time to open a
-session (about 3.0 s warm or 7.4 s cold).
+### Wire transfer and output format reductions
+
+Measured over encrypted HTTPS between a Linux client and an Apple Silicon Metal
+host:
+
+| Workload | Baseline | Optimized | Wire reduction |
+| --- | ---: | ---: | ---: |
+| First upload of uncompressed 12.7 MB `.blend` (FastCDC + Zstd chunks) | 12.67 MB | **5.18 MB** | **59.2%** |
+| Iterative edit upload of 12.7 MB `.blend` (FastCDC delta + Zstd) | 12.67 MB | **63.5 KB** | **99.5%** |
+| Download of uncompressed 12.7 MB `.blend` (`Content-Encoding: zstd`) | 12.67 MB | **5.19 MB** | **59.1%** |
+| 4-frame 720p batch render: `jpg` vs opaque-stripped `png` (SSIM 0.9979) | 4.96 MB | **796 KB** | **84.0%** |
+| 4-frame 720p batch render: `webp` vs opaque-stripped `png` (SSIM 0.9975) | 4.96 MB | **392 KB** | **92.1%** |
+| 720p interactive preview: `webp` vs `png` | 1.23 MB | **96.4 KB** | **92.2%** |
+| 540p interactive preview: `webp` vs `png` | 736 KB | **50.4 KB** | **93.2%** |
+
+Blender startup still accounts for most of the time to open a session (about
+3.2 s warm or 7.7 s cold).
 
 ## Architecture
 
