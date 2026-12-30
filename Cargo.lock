@@ -84,8 +84,10 @@ name = "brender-cli"
 version = "0.1.0"
 dependencies = [
  "brender-client",
+ "brender-host",
  "brender-mcp",
  "brender-protocol",
+ "brender-worker",
  "clap",
  "futures-util",
  "serde_json",
@@ -112,6 +114,24 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
+]
+
+[[package]]
+name = "brender-host"
+version = "0.1.0"
+dependencies = [
+ "brender-capture",
+ "brender-client",
+ "brender-protocol",
+ "brender-worker",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -154,6 +174,7 @@ dependencies = [
 name = "brender-worker"
 version = "0.1.0"
 dependencies = [
+ "brender-capture",
  "brender-protocol",
  "command-fds",
  "futures-util",

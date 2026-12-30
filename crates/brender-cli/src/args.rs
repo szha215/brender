@@ -49,8 +49,47 @@ pub struct Output {
 pub enum Command {
     #[command(about = "Serve MCP over stdin and stdout", defer(mcp_help))]
     Mcp,
+    #[command(subcommand, about = "Run or pause this Mac's Metal pool")]
+    Host(Host),
+    #[command(subcommand, about = "Run a worker with scoped credentials")]
+    Worker(Worker),
     #[command(flatten)]
     Client(Box<ClientCommand>),
+}
+
+#[derive(Args)]
+pub struct LocalPool {
+    #[arg(long, help = "Metal pool ID")]
+    pub pool: PoolId,
+    #[arg(long, help = "Private host state directory")]
+    pub state_dir: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+pub enum Host {
+    #[command(about = "Connect this Apple Silicon Mac to the service")]
+    Run {
+        #[command(flatten)]
+        local: LocalPool,
+        #[arg(long, help = "Path to Blender.app")]
+        blender_app: Option<PathBuf>,
+        #[arg(long, help = "External brender_runner directory or its parent")]
+        runner: Option<PathBuf>,
+        #[arg(long, help = "Also prevent idle sleep while waiting for work")]
+        keep_awake: bool,
+    },
+    #[command(about = "Stop accepting new work locally without interrupting a render")]
+    Pause(LocalPool),
+    #[command(about = "Accept new work locally again")]
+    Resume(LocalPool),
+}
+
+#[derive(Subcommand)]
+pub enum Worker {
+    #[command(about = "Start the container worker")]
+    Run,
+    #[command(about = "Start the sandboxed macOS Metal worker")]
+    Metal,
 }
 
 fn mcp_help(command: clap::Command) -> clap::Command {

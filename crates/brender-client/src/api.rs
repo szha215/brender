@@ -1,6 +1,13 @@
 use std::{sync::Arc, time::Duration};
 
 use brender_protocol::{client::HealthAnswer, types::SecretUrl, wire::ErrorAnswer};
+use brender_protocol::{
+    host::{
+        HostDisconnectRequest, HostEndedRequest, HostPollAnswer, HostPollRequest, HostTakeAnswer,
+        HostTakeRequest,
+    },
+    types::{OperationId, PoolId},
+};
 use reqwest::{
     Client, Method, RequestBuilder, Response, StatusCode, Url,
     header::{CONTENT_LENGTH, HeaderValue},
@@ -11,7 +18,7 @@ use tokio::time::{sleep, timeout};
 
 use crate::{
     ANSWER_TIMEOUT, ClientConfig, ClientError, ConfigProblem, DEADLINE, FIRST_PAUSE, KEEP_ALIVE,
-    MAX_PAUSE, MAX_WAIT_SECONDS, Result, config::require_safe,
+    MAX_PAUSE, MAX_WAIT_SECONDS, PROBE_TIMEOUT, Result, config::require_safe,
 };
 
 const MAX_KEY_LENGTH: usize = 128;
@@ -124,6 +131,67 @@ impl BrenderApi {
             RequestKind::Idempotent,
         )
         .await
+    }
+
+    async fn host_call<T: DeserializeOwned>(
+        &self,
+        pool: &PoolId,
+        path: &str,
+        request: &impl serde::Serialize,
+    ) -> Result<T> {
+        let mut url = self.config.api_url.clone();
+        url.set_path(&format!("/host/v1/pools/{pool}/{path}"));
+        self.answer(
+            self.client
+                .post(url)
+                .bearer_auth(self.config.api_key.expose())
+                .timeout(PROBE_TIMEOUT)
+                .json(request),
+        )
+        .await
+    }
+
+    pub async fn host_poll(
+        &self,
+        pool: &PoolId,
+        request: &HostPollRequest,
+    ) -> Result<HostPollAnswer> {
+        self.host_call(pool, "poll", request).await
+    }
+
+    pub async fn host_take(
+        &self,
+        pool: &PoolId,
+        id: &OperationId,
+        request: &HostTakeRequest,
+    ) -> Result<HostTakeAnswer> {
+        self.host_call(pool, &format!("orders/{id}/take"), request)
+            .await
+    }
+
+    pub async fn host_ended(
+        &self,
+        pool: &PoolId,
+        id: &OperationId,
+        request: &HostEndedRequest,
+    ) -> Result<()> {
+        self.host_call::<serde_json::Map<String, serde_json::Value>>(
+            pool,
+            &format!("orders/{id}/ended"),
+            request,
+        )
+        .await
+        .map(drop)
+    }
+
+    pub async fn host_disconnect(
+        &self,
+        pool: &PoolId,
+        request: &HostDisconnectRequest,
+    ) -> Result<()> {
+        self.host_call::<serde_json::Map<String, serde_json::Value>>(pool, "disconnect", request)
+            .await
+            .map(drop)
     }
 
     fn endpoint(&self, path: &str) -> Url {
@@ -252,6 +320,26 @@ impl BrenderApi {
         let response = self.send(request).await?;
         let status = response.status();
         if let Some(error) = status_error(status) {
+            if response.url().path().starts_with("/host/v1/")
+                && matches!(
+                    status,
+                    StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                )
+                && let Ok(mut body) = response
+                    .json::<serde_json::Map<String, serde_json::Value>>()
+                    .await
+            {
+                body.entry("message")
+                    .or_insert_with(|| serde_json::Value::String(String::new()));
+                if let Ok(answer) = serde_json::from_value::<ErrorAnswer>(body.into())
+                    && matches!(
+                        answer.code.as_str(),
+                        "protocol_not_served" | "token_invalid" | "host_conflict"
+                    )
+                {
+                    return Err(ClientError::Refused(answer));
+                }
+            }
             return Err(error);
         }
         let bytes = response.bytes().await?;

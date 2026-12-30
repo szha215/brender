@@ -503,10 +503,7 @@ impl Session<'_> {
 }
 
 fn bounded(value: &str) -> String {
-    let text = redact_text(value);
-    text.chars()
-        .skip(text.chars().count().saturating_sub(60_000))
-        .collect()
+    brender_capture::bounded_tail(&redact_text(value)).to_owned()
 }
 
 async fn verify(path: &Path, expected: &Sha256) -> Result<()> {

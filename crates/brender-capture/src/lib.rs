@@ -40,6 +40,16 @@ pub struct CapturedOutput {
     pub total_bytes: u64,
 }
 
+#[must_use]
+pub fn bounded_tail(text: &str) -> &str {
+    let start = text
+        .char_indices()
+        .rev()
+        .nth(MAX_CHARACTERS - 1)
+        .map_or(0, |(i, _)| i);
+    text.split_at(start).1
+}
+
 pub fn decode_report(report: &[u8]) -> Result<CapturedOutput, CaptureError> {
     let (count, tail) = report
         .split_first_chunk::<8>()
@@ -49,14 +59,9 @@ pub fn decode_report(report: &[u8]) -> Result<CapturedOutput, CaptureError> {
     }
     let total_bytes = u64::from_be_bytes(*count);
     let text = String::from_utf8_lossy(tail);
-    let start = text
-        .char_indices()
-        .rev()
-        .nth(MAX_CHARACTERS - 1)
-        .map_or(0, |(i, _)| i);
-    let truncated = total_bytes > tail.len() as u64 || start > 0;
+    let suffix = bounded_tail(&text);
+    let truncated = total_bytes > tail.len() as u64 || suffix.len() < text.len();
     let text = if truncated {
-        let (_, suffix) = text.split_at(start);
         format!("{CUT_MARKER}{suffix}")
     } else {
         text.into_owned()

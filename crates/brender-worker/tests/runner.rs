@@ -16,6 +16,21 @@ fn command(id: brender_protocol::types::Positive) -> RunnerRequest {
 }
 
 #[tokio::test]
+async fn metal_worker_refuses_cpu_assignment_before_launch() -> Test {
+    let dir = tempfile::tempdir()?;
+    let mut config = fake("environment", dir.path());
+    config.required_device = Some(Device::Metal);
+    let result = BlenderProcess::start_in(&config, Device::Cpu, dir.path()).await;
+    assert!(matches!(
+        result,
+        Err(Error::Scene(
+            brender_protocol::wire::FailureReason::GpuInactive
+        ))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn rejects_incompatible_or_oversized_handshake() -> Test {
     let dir = tempfile::tempdir()?;
     for mode in ["version", "oversize"] {
@@ -75,7 +90,7 @@ async fn drains_invalid_utf8_flood_bounds_and_forgets_tail_then_quits() -> Test 
 #[tokio::test]
 async fn wrapper_environment_survives_and_cleanup_runs_once_even_on_failed_start() -> Test {
     use std::sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     };
     let dir = tempfile::tempdir()?;
@@ -83,21 +98,48 @@ async fn wrapper_environment_survives_and_cleanup_runs_once_even_on_failed_start
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();
         let mut config = fake(mode, dir.path());
-        config.on_cleanup = Mutex::new(Some(Box::new(move || {
+        config.on_cleanup = Some(Arc::new(move || {
             observed.fetch_add(1, Ordering::SeqCst);
-        })));
-        let process = BlenderProcess::start_in(&config, Device::Metal, dir.path()).await;
-        match mode {
-            "version" => assert!(matches!(process, Err(Error::Runner))),
-            "drop" => drop(process?),
-            "stop" => {
-                let mut runner = process?;
-                runner.stop().await?;
-                assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }));
+        for attempt in 1..=2 {
+            let process = BlenderProcess::start_in(&config, Device::Metal, dir.path()).await;
+            match mode {
+                "version" => assert!(matches!(process, Err(Error::Runner))),
+                "drop" => drop(process?),
+                "stop" => {
+                    let mut runner = process?;
+                    runner.stop().await?;
+                    assert_eq!(calls.load(Ordering::SeqCst), attempt);
+                }
+                _ => process?.quit().await?,
             }
-            _ => process?.quit().await?,
+            assert_eq!(calls.load(Ordering::SeqCst), attempt);
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn queued_termination_survives_the_preparation_handoff() -> Test {
+    use brender_protocol::{types::ApiToken, worker::WorkerEndReason};
+    use brender_worker::{api::Config, blender_process::RunnerConfig, run_with_signal};
+    use rustix::process::{Signal, getpid, kill_process};
+    use tokio::signal::unix::{SignalKind, signal};
+    let terminate = signal(SignalKind::terminate())?;
+    let mut delivered = signal(SignalKind::terminate())?;
+    kill_process(getpid(), Signal::TERM)?;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), delivered.recv()).await?,
+        Some(())
+    );
+    let config = Config::new(
+        "invalid".into(),
+        "wrk-aaaaaaaaaaaaaaaaaaaa".parse()?,
+        ApiToken::new(String::new()),
+    );
+    assert_eq!(
+        run_with_signal(config, RunnerConfig::default(), terminate).await?,
+        WorkerEndReason::Maintenance
+    );
     Ok(())
 }

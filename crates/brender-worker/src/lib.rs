@@ -9,7 +9,7 @@ mod png;
 mod session;
 pub mod storage;
 mod supervisor;
-pub use supervisor::run;
+pub use supervisor::{run, run_with_signal};
 
 use std::time::Duration;
 
@@ -106,7 +106,8 @@ fn millis(time: Duration) -> Milliseconds {
         .unwrap_or_default()
 }
 
-fn hex(bytes: &[u8]) -> String {
+#[must_use]
+pub fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut text = String::with_capacity(bytes.len() * 2);
     for byte in bytes {

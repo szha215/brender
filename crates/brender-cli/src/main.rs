@@ -48,6 +48,13 @@ fn main() -> ExitCode {
             runtime.shutdown_background();
             exit.into()
         }
+        Command::Host(command) => runtime.block_on(commands::local::host(
+            command,
+            &cli.output,
+            cli.config.as_deref(),
+            cli.api_url.as_deref(),
+        )),
+        Command::Worker(command) => runtime.block_on(commands::local::worker(command)),
         Command::Client(command) => {
             runtime.block_on(execute(*command, cli.output, cli.config, cli.api_url))
         }

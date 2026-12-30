@@ -20,6 +20,7 @@ use crate::{
 pub mod doctor;
 pub mod init;
 pub mod jobs;
+pub mod local;
 pub mod pools;
 pub mod ps;
 pub mod scenes;

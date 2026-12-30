@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use brender_capture::DRAIN_TIMEOUT as DRAIN;
 use brender_protocol::{
     EXPECTED_BLENDER_VERSION,
     redact::redact_text,
@@ -35,7 +36,6 @@ use crate::{Error, Result};
 
 const EXIT: Duration = Duration::from_secs(5);
 const REAP: Duration = Duration::from_secs(10);
-const DRAIN: Duration = Duration::from_millis(500);
 
 pub type Wrapper = Arc<dyn Fn(Command, &Path, &Path) -> Result<Command> + Send + Sync>;
 
@@ -43,9 +43,10 @@ pub struct RunnerConfig {
     pub executable: PathBuf,
     pub script: PathBuf,
     pub version: String,
+    pub required_device: Option<Device>,
     pub start_timeout: Duration,
     pub wrap_command: Option<Wrapper>,
-    pub on_cleanup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub on_cleanup: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for RunnerConfig {
@@ -54,9 +55,10 @@ impl Default for RunnerConfig {
             executable: "/opt/blender/blender".into(),
             script: "/opt/brender-runner/start.py".into(),
             version: EXPECTED_BLENDER_VERSION.into(),
+            required_device: None,
             start_timeout: Duration::from_secs(300),
             wrap_command: None,
-            on_cleanup: Mutex::default(),
+            on_cleanup: None,
         }
     }
 }
@@ -220,7 +222,7 @@ impl Output {
     }
 }
 
-struct Cleanup(Option<Box<dyn FnOnce() + Send>>);
+struct Cleanup(Option<Arc<dyn Fn() + Send + Sync>>);
 
 impl Cleanup {
     fn run(&mut self) {
@@ -256,7 +258,13 @@ fn stream(socket: Socket) -> Result<UnixStream> {
 
 impl BlenderProcess {
     pub async fn start_in(config: &RunnerConfig, device: Device, scenes: &Path) -> Result<Self> {
-        let cleanup = Cleanup(config.on_cleanup.lock().map_err(|_| Error::Io)?.take());
+        if config
+            .required_device
+            .is_some_and(|required| required != device)
+        {
+            return Err(Error::Scene(FailureReason::GpuInactive));
+        }
+        let cleanup = Cleanup(config.on_cleanup.clone());
         if cfg!(target_os = "macos") {
             crate::macos_sandbox::verify_sandbox().await?;
         }

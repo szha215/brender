@@ -34,6 +34,28 @@ Use `brender doctor --offline` to check configuration without contacting the ser
 Use `brender ps` to see hosts, pools, workers and active jobs or sessions.
 Run `brender ps --watch` for live updates, or add `--json` or `--compact` for NDJSON.
 
+### Run a Metal host
+
+On Apple Silicon macOS, configure the service URL and a per-host key. Install
+Blender 5.3.1 and supply the external GPL runner directory. Run the first
+command in one terminal and use the others in a second terminal.
+
+```sh
+brender host run --pool mac-1 --runner ./runtime/blender/brender_runner
+brender host pause --pool mac-1
+brender host resume --pool mac-1
+```
+
+Pause and resume work offline. Pausing lets an active worker finish.
+Use the same `--state-dir` outside `/Users` for all three commands if you
+override the default cache location. Use `--blender-app` for a custom install.
+The host prevents sleep during work. Add `--keep-awake` to include idle time.
+
+The host launches `brender worker metal` automatically. Containers can run
+`brender worker run` with `BRENDER_WORKER_ID`, `BRENDER_API_URL` and
+`BRENDER_START_TOKEN`. Set `BRENDER_BLENDER_BIN` and `BRENDER_RUNNER_DIR`
+to override the container paths.
+
 ### Choose a pool
 
 Use `--on` with a preset, pool ID, provider, GPU, `provider/GPU` (such as

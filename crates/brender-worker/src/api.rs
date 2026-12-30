@@ -35,6 +35,23 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn from_environment() -> Result<Self> {
+        let required = |name| std::env::var(name).map_err(|_| Error::Config);
+        let mut config = Self::new(
+            required("BRENDER_API_URL")?,
+            required("BRENDER_WORKER_ID")?
+                .parse()
+                .map_err(|_| Error::Config)?,
+            ApiToken::new(required("BRENDER_START_TOKEN")?),
+        );
+        if let Some(value) = std::env::var_os("BRENDER_WORKER_IDENTITY_AUDIENCE") {
+            config.identity_audience = Some(value.into_string().map_err(|_| Error::Config)?);
+        } else if std::env::var_os("CLOUD_RUN_EXECUTION").is_some() {
+            config.identity_audience = Some(config.url.clone());
+        }
+        Ok(config)
+    }
+
     #[must_use]
     pub fn new(url: String, worker_id: WorkerId, start_token: ApiToken) -> Self {
         Self {

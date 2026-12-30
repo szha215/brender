@@ -74,9 +74,20 @@ pub(crate) struct Worker {
 }
 
 pub async fn run(config: Config, runner: RunnerConfig) -> Result<End> {
+    run_with_signal(config, runner, signal(SignalKind::terminate())?).await
+}
+
+pub async fn run_with_signal(
+    config: Config,
+    runner: RunnerConfig,
+    mut terminate: tokio::signal::unix::Signal,
+) -> Result<End> {
     let started = Instant::now();
-    let mut terminate = signal(SignalKind::terminate())?;
-    let (api, assignment) = Api::register(config, started).await?;
+    let (api, assignment) = tokio::select! {
+        biased;
+        _=terminate.recv()=>return Ok(End::Maintenance),
+        result=Api::register(config,started)=>result?,
+    };
     let device = match assignment.renders_on {
         RendersOn::Optix => Device::Optix,
         RendersOn::Metal => Device::Metal,
