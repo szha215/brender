@@ -1,0 +1,350 @@
+use std::path::PathBuf;
+
+use brender_client::Overwrite;
+use brender_protocol::{
+    client::Provider,
+    types::{
+        Camera, Dimension, Gpu, JobId, Label, OperationId, PoolId, Positive, Region, Samples,
+        SessionId, Sha256,
+    },
+    wire::{ImageFormat, RenderSettingsIn},
+};
+use clap::{Args, Parser, Subcommand, builder::TypedValueParser};
+
+use crate::frames::Frames;
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Send Blender scenes to a render service and fetch the frames",
+    after_help = "Set BRENDER_API_URL and BRENDER_API_KEY or BRENDER_API_KEY_FILE.\nExit codes: 0 success, 1 failed or refused, 2 unavailable or timed out, 3 usage, configuration or authentication, 5 outcome unknown, 130 interrupted."
+)]
+pub struct Cli {
+    #[arg(long, global = true, help = "Read a specific brender.toml")]
+    pub config: Option<String>,
+    #[arg(long, global = true, help = "Override the service URL")]
+    pub api_url: Option<String>,
+    #[command(flatten)]
+    pub output: Output,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Args)]
+pub struct Output {
+    #[arg(long, global = true, help = "Print pretty JSON")]
+    pub json: bool,
+    #[arg(
+        long,
+        global = true,
+        help = "Print one line of JSON without null fields"
+    )]
+    pub compact: bool,
+    #[arg(short, long, global = true, help = "Suppress progress messages")]
+    pub quiet: bool,
+}
+
+#[derive(Subcommand)]
+pub enum Command {
+    #[command(about = "List pools in service order with availability and prices")]
+    Pools,
+    #[command(about = "Check client configuration and service readiness")]
+    Doctor {
+        #[arg(long, help = "Skip network checks")]
+        offline: bool,
+    },
+    #[command(about = "Create a private brender.toml and show MCP configuration")]
+    Init(Init),
+    #[command(flatten)]
+    Job(Job),
+    #[command(subcommand, about = "Upload or inspect a scene")]
+    Scene(Scene),
+    #[command(subcommand, about = "Work with an interactive Blender session")]
+    Session(Session),
+}
+
+#[derive(Args)]
+pub struct Init {
+    #[arg(long, help = "Reference a private API key file (mode 0600)")]
+    pub key_file: Option<PathBuf>,
+    #[arg(long, help = "Placement to use when --on is omitted")]
+    pub default_target: Option<String>,
+    #[arg(
+        long,
+        help = "Write the config here instead of the user config directory"
+    )]
+    pub output: Option<PathBuf>,
+    #[arg(long, help = "Preview the setup without writing files")]
+    pub dry_run: bool,
+    #[arg(long, help = "Replace an existing config")]
+    pub force: bool,
+}
+
+#[derive(Subcommand)]
+pub enum Job {
+    #[command(about = "Upload a packed .blend and render frames")]
+    Submit(Submit),
+    #[command(about = "Inspect a job")]
+    Status { job_id: JobId },
+    #[command(about = "Wait for a job and optionally fetch frames")]
+    Wait {
+        job_id: JobId,
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            help = "Stop waiting after this long, leaving the job running"
+        )]
+        timeout: Option<u64>,
+        #[arg(long, value_name = "DIR", value_parser = utf8_path, help = "Download completed frames")]
+        to: Option<PathBuf>,
+        #[arg(long, action = clap::ArgAction::SetTrue, value_parser = overwrite_parser(), requires = "to", help = "Replace existing frames")]
+        overwrite: Overwrite,
+    },
+    #[command(about = "Fetch and verify completed frames")]
+    Download {
+        job_id: JobId,
+        #[arg(long, value_name = "DIR", value_parser = utf8_path, help = "Destination directory")]
+        to: PathBuf,
+        #[arg(long, action = clap::ArgAction::SetTrue, value_parser = overwrite_parser(), help = "Replace existing frames")]
+        overwrite: Overwrite,
+    },
+    #[command(about = "Stop a job, keeping completed frames")]
+    Cancel { job_id: JobId },
+    #[command(about = "Retry unfinished frames, keeping the original placement by default")]
+    Retry {
+        job_id: JobId,
+        #[command(flatten)]
+        create: Create,
+    },
+}
+
+#[derive(Args)]
+pub struct Submit {
+    pub scene: PathBuf,
+    #[command(flatten)]
+    pub create: Create,
+    #[arg(
+        long,
+        default_value = "1",
+        help = "Frames or inclusive ranges, e.g. 1,3,5-8"
+    )]
+    pub frames: Frames,
+    #[arg(long, value_name = "WxH", value_parser = resolution, help = "Override scene dimensions")]
+    pub resolution: Option<Resolution>,
+    #[arg(long, help = "Override scene samples")]
+    pub samples: Option<Samples>,
+    #[arg(long, default_value = "png", value_parser = image_format, help = "Output format (png or exr)")]
+    pub format: ImageFormat,
+    #[arg(long, help = "Override the scene camera")]
+    pub camera: Option<Camera>,
+    #[arg(long, help = "Trust and enable scripts embedded in the scene")]
+    pub allow_scripts: bool,
+    #[arg(long, help = "Wait for the job to finish")]
+    pub wait: bool,
+    #[arg(
+        long,
+        requires = "wait",
+        value_name = "SECONDS",
+        help = "Limit the wait without cancelling the job"
+    )]
+    pub timeout: Option<u64>,
+    #[arg(
+        long,
+        requires = "wait",
+        value_name = "DIR",
+        value_parser = utf8_path, help = "Download completed frames after waiting"
+    )]
+    pub to: Option<PathBuf>,
+    #[arg(long, action = clap::ArgAction::SetTrue, value_parser = overwrite_parser(), requires = "to", help = "Replace existing frames")]
+    pub overwrite: Overwrite,
+}
+
+#[derive(Args)]
+pub struct Create {
+    #[arg(long, value_name = "TEXT", value_parser = idempotency_key, help = "Reuse this key when repeating the same request")]
+    pub idempotency_key: Option<String>,
+    #[command(flatten)]
+    pub target: Target,
+}
+
+#[derive(Args)]
+pub struct Target {
+    #[arg(long, conflicts_with_all = ["pool", "provider", "region", "gpu", "auto"], help = "Preset, pool, provider, GPU or provider/region/GPU")]
+    pub on: Option<String>,
+    #[arg(long, conflicts_with_all = ["provider", "region", "gpu", "auto"], help = "Exact pool ID")]
+    pub pool: Option<PoolId>,
+    #[arg(long, conflicts_with = "auto", help = "Provider (local, gcp or aws)")]
+    pub provider: Option<Provider>,
+    #[arg(long, conflicts_with = "auto", help = "Provider region")]
+    pub region: Option<Region>,
+    #[arg(long, conflicts_with = "auto", help = "GPU model")]
+    pub gpu: Option<Gpu>,
+    #[arg(long, help = "Use the service's default priority order")]
+    pub auto: bool,
+}
+
+#[derive(Subcommand)]
+pub enum Scene {
+    #[command(about = "Upload a packed .blend")]
+    Upload { scene: PathBuf },
+    #[command(about = "Check a stored scene by content hash")]
+    Status { sha256: Sha256 },
+    #[command(about = "Download and verify a stored scene")]
+    Download {
+        sha256: Sha256,
+        #[arg(long, value_name = "FILE", value_parser = utf8_path, help = "Save the .blend here")]
+        to: PathBuf,
+        #[arg(long, action = clap::ArgAction::SetTrue, value_parser = overwrite_parser(), help = "Replace an existing .blend")]
+        overwrite: Overwrite,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum Session {
+    #[command(about = "Open a packed .blend in a new session")]
+    Start(Start),
+    #[command(about = "Run Python and optionally render a preview")]
+    Run(Run),
+    #[command(about = "Save the open scene as a new version")]
+    Save {
+        session_id: SessionId,
+        #[arg(long, default_value = "1", help = "Last confirmed session generation")]
+        generation: Positive,
+        #[arg(
+            long,
+            value_name = "OP_ID",
+            help = "Reuse this command ID for the same save"
+        )]
+        id: Option<OperationId>,
+    },
+    #[command(about = "Wait for a command and recover its output and pictures")]
+    Result {
+        session_id: SessionId,
+        command: OperationId,
+        #[arg(long, value_name = "DIR", value_parser = utf8_path, help = "Picture directory (defaults to the session ID)")]
+        to: Option<PathBuf>,
+    },
+    #[command(about = "Inspect a session and its generation")]
+    Status { session_id: SessionId },
+    #[command(about = "Stop a session and optionally fetch its last save")]
+    Stop {
+        session_id: SessionId,
+        #[arg(
+            long,
+            value_name = "FILE",
+            value_parser = utf8_path, help = "Download the last confirmed .blend here"
+        )]
+        download_to: Option<PathBuf>,
+        #[arg(long, action = clap::ArgAction::SetTrue, value_parser = overwrite_parser(), requires = "download_to", help = "Replace an existing .blend")]
+        overwrite: Overwrite,
+    },
+}
+
+#[derive(Args)]
+pub struct Start {
+    pub scene: PathBuf,
+    #[command(flatten)]
+    pub create: Create,
+    #[arg(long, help = "Limit total session time in minutes")]
+    pub minutes: Option<Positive>,
+    #[arg(long, help = "Label the session")]
+    pub label: Option<Label>,
+    #[arg(long, help = "Return as soon as the session is created")]
+    pub no_wait: bool,
+    #[arg(long, help = "Trust and enable scripts embedded in the scene")]
+    pub allow_scripts: bool,
+}
+
+#[derive(Args)]
+pub struct Run {
+    pub session_id: SessionId,
+    #[arg(
+        long,
+        required_unless_present_any = ["code_file", "render"],
+        conflicts_with = "code_file",
+        help = "Python source"
+    )]
+    pub code: Option<String>,
+    #[arg(long, help = "Read Python source from a UTF-8 file")]
+    pub code_file: Option<PathBuf>,
+    #[arg(long, default_value = "1", help = "Last confirmed session generation")]
+    pub generation: Positive,
+    #[arg(
+        long,
+        value_name = "OP_ID",
+        help = "Reuse this command ID for the same run"
+    )]
+    pub id: Option<OperationId>,
+    #[arg(long, visible_alias = "preview-frame", value_name = "FRAMES", value_parser = preview, help = "Render frames after the code, e.g. 1,5-8")]
+    pub render: Option<Frames>,
+    #[arg(long, requires = "render", help = "Override the preview camera")]
+    pub camera: Option<Camera>,
+    #[arg(long, value_name = "DIR", value_parser = utf8_path, help = "Picture directory (defaults to the session ID)")]
+    pub to: Option<PathBuf>,
+    #[arg(long, requires = "render", value_name = "WxH", value_parser = resolution, help = "Preview dimensions")]
+    pub resolution: Option<Resolution>,
+    #[arg(long, requires = "render", help = "Preview samples")]
+    pub samples: Option<Samples>,
+}
+
+fn utf8_path(path: &str) -> Result<PathBuf, &'static str> {
+    if path.is_empty() {
+        return Err("expected a path");
+    }
+    Ok(path.into())
+}
+
+fn preview(spec: &str) -> Result<Frames, String> {
+    let frames: Frames = spec.parse()?;
+    if frames.0.len() > brender_protocol::MAX_PREVIEW_FRAMES {
+        return Err(format!(
+            "at most {} preview frames",
+            brender_protocol::MAX_PREVIEW_FRAMES
+        ));
+    }
+    Ok(frames)
+}
+
+fn idempotency_key(key: &str) -> Result<String, &'static str> {
+    const MAX_KEY_LENGTH: usize = 128;
+    if (1..=MAX_KEY_LENGTH).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic()) {
+        Ok(key.to_owned())
+    } else {
+        Err("expected 1 to 128 visible ASCII characters")
+    }
+}
+
+fn overwrite_parser() -> impl TypedValueParser<Value = Overwrite> {
+    clap::builder::BoolValueParser::new().map(|replace| {
+        if replace {
+            Overwrite::Replace
+        } else {
+            Overwrite::Refuse
+        }
+    })
+}
+
+fn image_format(name: &str) -> Result<ImageFormat, &'static str> {
+    match name {
+        "png" => Ok(ImageFormat::Png),
+        "exr" => Ok(ImageFormat::Exr),
+        _ => Err("expected png or exr"),
+    }
+}
+
+type Resolution = (Dimension, Dimension);
+
+fn resolution(text: &str) -> Result<Resolution, &'static str> {
+    let (width, height) = text.split_once('x').ok_or("expected WIDTHxHEIGHT")?;
+    Ok((width.parse()?, height.parse()?))
+}
+
+pub fn render(size: Option<Resolution>, samples: Option<Samples>) -> RenderSettingsIn {
+    let (width, height) = size.unzip();
+    RenderSettingsIn {
+        width,
+        height,
+        samples,
+        ..Default::default()
+    }
+}

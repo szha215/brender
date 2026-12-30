@@ -48,5 +48,6 @@ fn all_client_futures_are_send() -> Result<(), Box<dyn std::error::Error>> {
     assert_send(api.download_scene(&hash.parse()?, path, Overwrite::Refuse));
     assert_send(api.download(&download, path, Overwrite::Refuse));
     assert_send(api.download_job_frames(&job, path, Overwrite::Refuse));
+    assert_send(api.download_job_frames_with_status(&job, path, Overwrite::Refuse));
     Ok(())
 }

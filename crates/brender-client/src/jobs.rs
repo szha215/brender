@@ -214,6 +214,17 @@ impl BrenderApi {
         folder: &Path,
         overwrite: Overwrite,
     ) -> Result<Vec<PathBuf>> {
+        self.download_job_frames_with_status(id, folder, overwrite)
+            .await
+            .map(|(_, files)| files)
+    }
+
+    pub async fn download_job_frames_with_status(
+        &self,
+        id: &JobId,
+        folder: &Path,
+        overwrite: Overwrite,
+    ) -> Result<(JobAnswer, Vec<PathBuf>)> {
         let job = self.job_status(id).await?;
         if job.job_id != *id {
             return Err(ClientError::Json);
@@ -267,7 +278,7 @@ impl BrenderApi {
         if expected.is_some_and(|remaining| !remaining.is_empty()) {
             return Err(ClientError::IntegrityMismatch);
         }
-        Ok(files)
+        Ok((job, files))
     }
 }
 
