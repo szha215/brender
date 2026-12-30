@@ -6,7 +6,7 @@ yanked = "deny"
 unmaintained = "all"
 
 [licenses]
-allow = ["MIT", "AGPL-3.0-or-later", "Apache-2.0", "Unicode-3.0"]
+allow = ["MIT", "AGPL-3.0-or-later", "Apache-2.0", "Unicode-3.0", "ISC", "BSD-3-Clause"]
 confidence-threshold = 0.95
 
 [bans]

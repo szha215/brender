@@ -1,0 +1,159 @@
+use std::path::Path;
+
+use brender_protocol::{
+    client::{SceneAnswer, SceneState, SceneUploadRequest},
+    types::Sha256 as SceneHash,
+    wire::SignedUpload,
+};
+use futures_util::TryStreamExt;
+use md5::{Digest, Md5};
+use reqwest::{
+    Body, Method, StatusCode,
+    header::{CONTENT_LENGTH, HeaderName, HeaderValue},
+};
+use sha2::Sha256;
+use tokio::{
+    fs::File,
+    io::{AsyncReadExt, AsyncSeekExt},
+    time::Instant,
+};
+use tokio_util::io::ReaderStream;
+
+use super::{BLOCK_BYTES, TransferRetry, hex, storage_error, while_progressing};
+use crate::{BrenderApi, ClientError, Result, api::Retry};
+
+const MAX_REFUSED_ADDRESSES: usize = 3;
+const BLEND_STARTS: &[&[u8]] = &[b"BLENDER", b"\x28\xb5\x2f\xfd", b"\x1f\x8b"];
+
+async fn describe(file: &mut File) -> Result<SceneUploadRequest> {
+    let mut block = vec![0; BLOCK_BYTES];
+    let mut sha256 = Sha256::new();
+    let mut md5 = Md5::new();
+    let mut size = 0_i64;
+    loop {
+        let n = file.read(&mut block).await?;
+        if n == 0 {
+            break;
+        }
+        let bytes = block.get(..n).ok_or(ClientError::IntegrityMismatch)?;
+        if size == 0 && !BLEND_STARTS.iter().any(|prefix| bytes.starts_with(prefix)) {
+            return Err(ClientError::InvalidRequest);
+        }
+        sha256.update(bytes);
+        md5.update(bytes);
+        size = size
+            .checked_add(i64::try_from(n).map_err(|_| ClientError::TooLarge)?)
+            .ok_or(ClientError::TooLarge)?;
+    }
+    Ok(SceneUploadRequest {
+        sha256: hex(&sha256.finalize())
+            .parse()
+            .map_err(|_| ClientError::IntegrityMismatch)?,
+        md5: hex(&md5.finalize())
+            .parse()
+            .map_err(|_| ClientError::IntegrityMismatch)?,
+        size: size.try_into().map_err(|_| ClientError::InvalidRequest)?,
+    })
+}
+
+fn verified(scene: SceneAnswer, expected: &SceneHash) -> Result<SceneAnswer> {
+    if scene.sha256 != *expected
+        || !matches!(scene.state, SceneState::Ready | SceneState::Marked)
+        || scene.upload.is_some()
+    {
+        return Err(ClientError::IntegrityMismatch);
+    }
+    Ok(scene)
+}
+
+impl BrenderApi {
+    pub async fn scene(&self, hash: &SceneHash) -> Result<SceneAnswer> {
+        let scene: SceneAnswer = self
+            .call(self.get(&format!("scenes/{hash}")), Retry::Idempotent)
+            .await?;
+        if scene.sha256 != *hash {
+            return Err(ClientError::IntegrityMismatch);
+        }
+        Ok(scene)
+    }
+
+    pub async fn upload_scene(&self, path: &Path) -> Result<SceneAnswer> {
+        let mut file = File::open(path).await?;
+        let request = describe(&mut file).await?;
+        let mut retries = TransferRetry::new();
+        let mut refused = 0;
+        loop {
+            let scene: SceneAnswer = self
+                .call(self.post("scenes").json(&request), Retry::Idempotent)
+                .await?;
+            let Some(upload) = &scene.upload else {
+                return verified(scene, &request.sha256);
+            };
+            if scene.sha256 != request.sha256 || scene.state != SceneState::Uploading {
+                return Err(ClientError::IntegrityMismatch);
+            }
+            let broken = match self.put(upload, &mut file, i64::from(request.size)).await {
+                Ok(status) if status.is_success() || status == StatusCode::PRECONDITION_FAILED => {
+                    false
+                }
+                Ok(status @ (StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN)) => {
+                    refused += 1;
+                    if refused >= MAX_REFUSED_ADDRESSES {
+                        return Err(storage_error(status));
+                    }
+                    true
+                }
+                Ok(status)
+                    if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS =>
+                {
+                    true
+                }
+                Ok(status) => return Err(storage_error(status)),
+                Err(ClientError::Unavailable | ClientError::Http) => true,
+                Err(error) => return Err(error),
+            };
+            let confirm = self.post(&format!("scenes/{}/confirm", request.sha256));
+            match self.call(confirm, Retry::Idempotent).await {
+                Err(ClientError::Refused(error)) if broken && error.code == "scene_missing" => {
+                    retries.wait(self.deadline).await?;
+                }
+                result => return verified(result?, &request.sha256),
+            }
+        }
+    }
+
+    async fn put(&self, upload: &SignedUpload, file: &mut File, size: i64) -> Result<StatusCode> {
+        let mut request = self.storage(Method::PUT, &upload.url)?;
+        let mut signed_length = false;
+        for (name, value) in upload.headers.expose() {
+            let name = HeaderName::try_from(name).map_err(|_| ClientError::Json)?;
+            if name == CONTENT_LENGTH {
+                if signed_length || *value != size.to_string() {
+                    return Err(ClientError::IntegrityMismatch);
+                }
+                signed_length = true;
+            }
+            let mut value = HeaderValue::try_from(value).map_err(|_| ClientError::Json)?;
+            value.set_sensitive(true);
+            request = request.header(name, value);
+        }
+        if !signed_length {
+            request = request.header(CONTENT_LENGTH, size);
+        }
+        file.rewind().await?;
+        let reader = file
+            .try_clone()
+            .await?
+            .take(u64::try_from(size).map_err(|_| ClientError::TooLarge)?);
+        while_progressing(self.deadline, async move |progress| {
+            let chunks = ReaderStream::with_capacity(reader, BLOCK_BYTES).inspect_ok(move |_| {
+                progress.send_replace(Instant::now());
+            });
+            Ok(self
+                .send(request.body(Body::wrap_stream(chunks)))
+                .await?
+                .status())
+        })
+        .await
+    }
+}

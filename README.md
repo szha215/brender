@@ -5,9 +5,36 @@ Its command-line interface and Model Context Protocol (MCP) server share one
 workflow. Open a scene, edit it in a live Blender session, inspect previews,
 then save the scene and submit its frames for batch rendering.
 
-The project is in development. This checkout contains the Rust workspace
-tooling and [wire protocol test vectors](contracts/v4/README.md).
+The project is in development. This checkout contains the Rust client,
+protocol types, workspace tooling and [wire protocol test vectors](contracts/v4/README.md).
 It does not yet include a runnable render service.
+
+## Client configuration
+
+`brender_client::ClientConfig::load()` reads the file named by `BRENDER_CONFIG`.
+By default it looks for `brender/brender.toml` under `XDG_CONFIG_HOME` or
+`~/.config`. The file is optional when the environment supplies both the
+service address and key.
+
+```toml
+api_url = "http://127.0.0.1:8680"
+default_pool = "draw"
+
+[targets]
+draw = ["mac-1", "gcp/l4"]
+final = ["gcp/pro6000"]
+```
+
+`BRENDER_API_URL` takes precedence over `BRENDER_URL`, then `api_url`.
+Supply the key through `BRENDER_API_KEY`, `BRENDER_API_KEY_FILE` or the
+`api_key` setting, in that order. Keep any file containing a key private
+(mode 0600 on Unix). Use HTTPS outside loopback.
+
+Call `ClientConfig::resolve_target` with the result of `BrenderApi::list_pools`.
+It returns placements in preset order. An ambiguous shorthand returns the
+matching pool IDs so you can choose an exact pool. Use one idempotency key
+per job submission, retry or session start. Reuse that key when repeating
+the same request after an uncertain outcome.
 
 ## Architecture
 

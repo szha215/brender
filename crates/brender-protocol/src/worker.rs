@@ -253,6 +253,12 @@ impl EndRequest {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct SessionCall {
+    pub generation: Positive,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct NextCommandRequest {
     pub generation: Positive,
     #[serde(default = "default_worker_wait_seconds")]

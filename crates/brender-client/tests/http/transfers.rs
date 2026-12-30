@@ -1,0 +1,648 @@
+use std::{fs, time::Duration};
+
+use brender_client::{BrenderApi, ClientConfig, ClientError};
+use brender_protocol::{client::SceneState, wire::Download};
+use serde_json::{Value, json};
+use tokio::{io::AsyncWriteExt, time::sleep};
+
+use super::{HASH, JOB, Server, Test, job, key};
+
+const ABC_MD5: &str = "900150983cd24fb0d6963f7d28e17f72";
+
+fn blob(url: &str) -> Test<Download> {
+    Ok(serde_json::from_value(
+        json!({"url":format!("{url}/raw?signature=secret"),
+        "size":3,"md5":ABC_MD5}),
+    )?)
+}
+
+#[tokio::test]
+async fn upload_confirms_uncertain_put_before_renewing_and_accepts_precondition_failure() -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?;
+    let folder = tempfile::tempdir()?;
+    let scene = folder.path().join("scene.blend");
+    let mut data = b"BLENDER".to_vec();
+    data.resize(1_100_007, b'A');
+    fs::write(&scene, &data)?;
+    let serve = async {
+        for status in [503, 412] {
+            let announce = server.accept("POST /v1/scenes").await?;
+            assert_eq!(
+                serde_json::from_slice::<Value>(&announce.body)?,
+                json!({
+                    "sha256":HASH, "size":1_100_007, "md5":"99af83ab8b1dc2f4426717797e7169d5"
+                })
+            );
+            announce.answer(200,json!({
+                "sha256":HASH, "state":"uploading", "upload":{
+                    "url":format!("{}/put?signature={status}",server.url),
+                    "headers":{"x-signed":"token/value+1","Content-Length":"1100007","if-none-match":"*"}
+                }
+            })).await?;
+            let put = server
+                .accept(&format!("PUT /put?signature={status}"))
+                .await?;
+            assert_eq!(
+                put.headers.get("x-signed").map(String::as_str),
+                Some("token/value+1")
+            );
+            assert_eq!(
+                put.headers.get("if-none-match").map(String::as_str),
+                Some("*")
+            );
+            assert_eq!(put.body.len(), data.len());
+            assert!(put.body == data);
+            put.bytes(status, "", b"").await?;
+            let confirm = server
+                .accept(&format!("POST /v1/scenes/{HASH}/confirm"))
+                .await?;
+            assert_eq!(confirm.body, b"");
+            if status == 503 {
+                confirm
+                    .answer(409, json!({"code":"scene_missing","message":"missing"}))
+                    .await?;
+            } else {
+                confirm
+                    .answer(200, json!({"sha256":HASH,"state":"ready"}))
+                    .await?;
+            }
+        }
+        Test::Ok(())
+    };
+    let (answer, wire_result) = tokio::join!(api.upload_scene(&scene), serve);
+    wire_result?;
+    let ready = answer?;
+    assert_eq!(ready.sha256.as_ref(), HASH);
+    assert_eq!(ready.state, SceneState::Ready);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_untrusted_blob_origins_before_connecting() -> Test {
+    let server = Server::start().await?;
+    let remote = BrenderApi::new(ClientConfig::new("https://example.com", &key())?)?;
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("image");
+    let local = server.api()?;
+    for (api, url) in [
+        (&remote, server.url.as_str()),
+        (&local, "http://example.com"),
+    ] {
+        let error = api
+            .download(&blob(url)?, &path, false)
+            .await
+            .err()
+            .ok_or("plaintext URL accepted")?;
+        assert!(matches!(error, ClientError::InsecureUrl));
+        assert!(!format!("{error:?}{error}").contains("signature=secret"));
+    }
+    tokio::select! {
+        () = sleep(Duration::from_millis(50)) => {},
+        _ = server.listener.accept() => return Err("unexpected connection".into()),
+    }
+    assert_eq!(fs::read_dir(folder.path())?.count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn four_downloads_run_before_the_fifth_and_preserve_frame_order() -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?;
+    let folder = tempfile::tempdir()?;
+    let frames: Vec<_> = (1..=5).map(|number| json!({
+        "number":number,"state":"done","download":{"url":format!("{}/image",server.url),"size":3,"md5":ABC_MD5}
+    })).collect();
+    let serve = async {
+        server
+            .accept(&format!("GET /v1/jobs/{JOB}"))
+            .await?
+            .answer(200, job("running"))
+            .await?;
+        server
+            .accept(&format!("GET /v1/jobs/{JOB}/frames"))
+            .await?
+            .answer(200, json!({"frames":frames}))
+            .await?;
+        let mut open = Vec::new();
+        for _ in 0..4 {
+            let get = server.accept("GET /image").await?;
+            assert_eq!(
+                get.headers.get("accept-encoding").map(String::as_str),
+                Some("identity")
+            );
+            open.push(get);
+        }
+        tokio::select! {
+            () = sleep(Duration::from_millis(80)) => {},
+            _ = server.listener.accept() => return Err("unexpected connection".into()),
+        }
+        for get in open.into_iter().rev() {
+            get.bytes(200, "", b"abc").await?;
+        }
+        server
+            .accept("GET /image")
+            .await?
+            .bytes(200, "", b"abc")
+            .await
+    };
+    let id = JOB.parse()?;
+    let (files, wire_result) =
+        tokio::join!(api.download_job_frames(&id, folder.path(), false), serve);
+    wire_result?;
+    let files = files?;
+    assert_eq!(files.len(), 5);
+    for (i, path) in (1..=5).zip(files) {
+        assert_eq!(path, folder.path().join(format!("frame_{i:04}.png")));
+        assert_eq!(fs::read(path)?, b"abc");
+    }
+    assert_eq!(fs::read_dir(folder.path())?.count(), 5);
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_body_resumes_with_range_and_verified_file_needs_no_second_request() -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?;
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("image");
+    let download = blob(&server.url)?;
+    let serve = async {
+        let mut first = server.accept("GET /raw?signature=secret").await?;
+        first
+            .stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\na")
+            .await?;
+        first.stream.shutdown().await?;
+        let next = server.accept("GET /raw?signature=secret").await?;
+        assert_eq!(
+            next.headers.get("range").map(String::as_str),
+            Some("bytes=1-")
+        );
+        next.bytes(206, "Content-Range: bytes 1-2/3\r\n", b"bc")
+            .await
+    };
+    let (result, wire_result) = tokio::join!(api.download(&download, &path, false), serve);
+    wire_result?;
+    result?;
+    drop(server);
+    api.download(&download, &path, false).await?;
+    assert_eq!(fs::read(path)?, b"abc");
+    Ok(())
+}
+
+#[tokio::test]
+async fn checksum_and_length_failures_clean_up_without_replacing_existing_file() -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?;
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("image");
+    fs::write(&path, b"old")?;
+    let download = blob(&server.url)?;
+    assert!(matches!(
+        api.download(&download, &path, false).await,
+        Err(ClientError::DestinationExists)
+    ));
+    for body in [b"bad".as_slice(), b"abcd", b"abc"] {
+        let serve = async {
+            server
+                .accept("GET /raw?signature=secret")
+                .await?
+                .bytes(200, "", body)
+                .await
+        };
+        let (result, wire_result) = tokio::join!(api.download(&download, &path, true), serve);
+        wire_result?;
+        match body {
+            b"bad" => assert!(matches!(result, Err(ClientError::IntegrityMismatch))),
+            b"abcd" => assert!(matches!(result, Err(ClientError::TooLarge))),
+            _ => result?,
+        }
+        assert_eq!(
+            fs::read(&path)?,
+            if body == b"abc" { b"abc" } else { b"old" }
+        );
+        assert_eq!(fs::read_dir(folder.path())?.count(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn gzip_is_checked_and_published_as_raw_bytes() -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?;
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("image");
+    let gzip = [
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 75, 76, 164, 12, 0, 0, 85, 101, 180, 137, 64, 0, 0, 0,
+    ];
+    for (size, md5) in [
+        (24, "014842d480b571495a4a0363793f7367"),
+        (24, "3ee9a8cb5ef5bdb0eab9d1ec6a1040e3"),
+    ] {
+        let download = serde_json::from_value(
+            json!({"url":format!("{}/gzip",server.url),"size":size,"md5":md5}),
+        )?;
+        let serve = async {
+            server
+                .accept("GET /gzip")
+                .await?
+                .bytes(200, "Content-Encoding: gzip\r\n", &gzip)
+                .await
+        };
+        let (result, wire_result) = tokio::join!(api.download(&download, &path, false), serve);
+        wire_result?;
+        if md5.starts_with('0') {
+            assert!(matches!(result, Err(ClientError::IntegrityMismatch)));
+            assert_eq!(fs::read_dir(folder.path())?.count(), 0);
+        } else {
+            result?;
+            assert_eq!(fs::read(&path)?, gzip);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn deadline_cancels_stalled_transfer_and_drops_temporary_file() -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?.with_deadline(Duration::from_millis(300));
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("image");
+    let download = blob(&server.url)?;
+    let serve = async {
+        let mut get = server.accept("GET /raw?signature=secret").await?;
+        get.stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\na")
+            .await?;
+        assert_eq!(fs::read_dir(folder.path())?.count(), 1);
+        Test::Ok(get)
+    };
+    let (result, held) = tokio::join!(api.download(&download, &path, false), serve);
+    drop(held?);
+    assert!(matches!(result, Err(ClientError::DeadlineExceeded)));
+    assert_eq!(fs::read_dir(folder.path())?.count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn manifest_rejects_a_frame_with_a_different_digest_before_storage_access() -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?;
+    let folder = tempfile::tempdir()?;
+    let id = JOB.parse()?;
+    let serve = async {
+        send_manifest(&server, 1, "175d31173eb9ab19673134eee29c3812").await?;
+        server.accept(&format!("GET /v1/jobs/{JOB}/frames")).await?.answer(200,json!({
+            "frames":[{"number":1,"state":"done","download":{"url":"http://example.com","size":3,"md5":"0".repeat(32)}}]
+        })).await
+    };
+    let (result, wire_result) =
+        tokio::join!(api.download_job_frames(&id, folder.path(), false), serve);
+    wire_result?;
+    assert!(matches!(result, Err(ClientError::IntegrityMismatch)));
+    assert!(folder.path().join(format!("manifest-{JOB}.json")).is_file());
+    assert_eq!(fs::read_dir(folder.path())?.count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_future_manifest_version_before_listing_frames() -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?.with_deadline(Duration::from_secs(1));
+    let folder = tempfile::tempdir()?;
+    let id = JOB.parse()?;
+    let (result, wire_result) = tokio::join!(
+        api.download_job_frames(&id, folder.path(), false),
+        send_manifest(&server, 2, "5cce9f442f4a4e7e9886daa5c669882e")
+    );
+    wire_result?;
+    assert!(matches!(result, Err(ClientError::IntegrityMismatch)));
+    Ok(())
+}
+
+async fn send_manifest(server: &Server, version: u8, md5: &str) -> Test {
+    let mut response = job("succeeded");
+    response
+        .as_object_mut()
+        .ok_or("missing job")?
+        .insert("files_until".into(), json!(super::TIME));
+    server
+        .accept(&format!("GET /v1/jobs/{JOB}"))
+        .await?
+        .answer(200, response)
+        .await?;
+    server
+        .accept(&format!("GET /v1/jobs/{JOB}/manifest"))
+        .await?
+        .answer(
+            200,
+            json!({
+                "url":format!("{}/manifest",server.url),"size":253,"md5":md5
+            }),
+        )
+        .await?;
+    let manifest = format!(
+        r#"{{"version":{version},"job_id":"{JOB}","outcome":"succeeded","scene_sha256":"{HASH}","frames":[{{"number":1,"state":"done","object":{{"size":3,"md5":"{ABC_MD5}"}}}}]}}"#
+    );
+    server
+        .accept("GET /manifest")
+        .await?
+        .bytes(200, "", manifest.as_bytes())
+        .await
+}
+
+#[tokio::test]
+async fn bad_signed_header_never_surfaces_in_http_diagnostics() -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?;
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("bad.blend");
+    let mut data = b"BLENDER".to_vec();
+    data.resize(1_100_007, b'A');
+    fs::write(&path, data)?;
+    let serve = async {
+        server
+            .accept("POST /v1/scenes")
+            .await?
+            .answer(
+                200,
+                json!({
+                    "sha256":HASH,"state":"uploading","upload":{
+                        "url":format!("{}/put?signature=secret",server.url),
+                        "headers":{"x-signed":"private-signature\ninvalid"}
+                    }
+                }),
+            )
+            .await
+    };
+    let (result, wire_result) = tokio::join!(api.upload_scene(&path), serve);
+    wire_result?;
+    let error = result.err().ok_or("accepted invalid header")?;
+    assert!(matches!(error, ClientError::Json));
+    let diagnostic = format!("{error:?} {error}");
+    assert!(!diagnostic.contains("signature=secret"));
+    assert!(!diagnostic.contains("private-signature"));
+    Ok(())
+}
+
+const SMALL_HASH: &str = "bebad1fc32a15a67cace8405265fb1bfea76c2cf903efe05dcce3b0cf1a35591";
+
+#[tokio::test]
+async fn marked_scene_is_already_stored_and_needs_no_put_or_confirmation() -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?;
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("small.blend");
+    fs::write(&path, b"BLENDER")?;
+    let serve = async {
+        let announce = server.accept("POST /v1/scenes").await?;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&announce.body)?.get("sha256"),
+            Some(&json!(SMALL_HASH))
+        );
+        announce
+            .answer(200, json!({"sha256":SMALL_HASH,"state":"marked"}))
+            .await
+    };
+    let (result, wire_result) = tokio::join!(api.upload_scene(&path), serve);
+    wire_result?;
+    assert_eq!(result?.state, SceneState::Marked);
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_or_unrecognized_scene_never_reaches_the_server() -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?;
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("invalid.blend");
+    for bytes in [b"".as_slice(), b"invalid contents"] {
+        fs::write(&path, bytes)?;
+        assert!(matches!(
+            api.upload_scene(&path).await,
+            Err(ClientError::InvalidRequest)
+        ));
+    }
+    tokio::select! {
+        () = sleep(Duration::from_millis(50)) => {},
+        _ = server.listener.accept() => return Err("invalid scene announced".into()),
+    }
+    Ok(())
+}
+
+async fn sign_upload(server: &Server, url: &str) -> Test {
+    server
+        .accept("POST /v1/scenes")
+        .await?
+        .answer(
+            200,
+            json!({
+                "sha256":SMALL_HASH,"state":"uploading","upload":{"url":url,"headers":{}}
+            }),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn refuses_plaintext_remote_upload_address() -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?;
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("scene.blend");
+    fs::write(&path, b"BLENDER")?;
+    let (result, wire_result) = tokio::join!(
+        api.upload_scene(&path),
+        sign_upload(&server, "http://example.com/put?signature=secret")
+    );
+    wire_result?;
+    assert!(matches!(result, Err(ClientError::InsecureUrl)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn refuses_a_third_expired_upload_address_without_more_retries() -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?;
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("scene.blend");
+    fs::write(&path, b"BLENDER")?;
+    let serve = async {
+        for (attempt, status) in [400, 403, 403].into_iter().enumerate() {
+            sign_upload(&server, &format!("{}/put/{attempt}", server.url)).await?;
+            let put = server.accept(&format!("PUT /put/{attempt}")).await?;
+            assert_eq!(put.body, b"BLENDER");
+            put.bytes(status, "", b"").await?;
+            if attempt < 2 {
+                server
+                    .accept(&format!("POST /v1/scenes/{SMALL_HASH}/confirm"))
+                    .await?
+                    .answer(409, json!({"code":"scene_missing","message":"missing"}))
+                    .await?;
+            }
+        }
+        Test::Ok(())
+    };
+    let (result, wire_result) = tokio::join!(api.upload_scene(&path), serve);
+    wire_result?;
+    assert!(matches!(result, Err(ClientError::Forbidden)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_oversized_chunked_stream_without_waiting_for_end_of_body() -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?.with_deadline(Duration::from_secs(1));
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("image");
+    let download = blob(&server.url)?;
+    let serve = async {
+        let mut request = server.accept("GET /raw?signature=secret").await?;
+        request
+            .stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n1\r\nd\r\n",
+            )
+            .await?;
+        Test::Ok(request)
+    };
+    let (result, held) = tokio::join!(api.download(&download, &path, false), serve);
+    drop(held?);
+    assert!(matches!(result, Err(ClientError::TooLarge)));
+    assert_eq!(fs::read_dir(folder.path())?.count(), 0);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_destination_is_never_followed_or_replaced() -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?;
+    let folder = tempfile::tempdir()?;
+    let target = folder.path().join("original");
+    let path = folder.path().join("link");
+    fs::write(&target, b"old")?;
+    std::os::unix::fs::symlink(&target, &path)?;
+    for overwrite in [false, true] {
+        assert!(matches!(
+            api.download(&blob(&server.url)?, &path, overwrite).await,
+            Err(ClientError::DestinationExists)
+        ));
+        assert_eq!(fs::read_link(&path)?, target);
+        assert_eq!(fs::read(&target)?, b"old");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn download_deadline_resets_on_stream_progress() -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?.with_deadline(Duration::from_millis(350));
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("image");
+    let download = blob(&server.url)?;
+    let serve = async {
+        let mut request = server.accept("GET /raw?signature=secret").await?;
+        request
+            .stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n")
+            .await?;
+        for byte in b"abc" {
+            sleep(Duration::from_millis(150)).await;
+            request.stream.write_u8(*byte).await?;
+        }
+        Test::Ok(())
+    };
+    let (result, wire_result) = tokio::join!(api.download(&download, &path, false), serve);
+    result?;
+    wire_result?;
+    assert_eq!(fs::read(path)?, b"abc");
+    Ok(())
+}
+
+#[tokio::test]
+async fn healthy_upload_steps_do_not_share_a_single_wall_clock_limit() -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?.with_deadline(Duration::from_millis(350));
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("scene.blend");
+    fs::write(&path, b"BLENDER")?;
+    let serve = async {
+        sleep(Duration::from_millis(150)).await;
+        sign_upload(&server, &format!("{}/put", server.url)).await?;
+        let put = server.accept("PUT /put").await?;
+        assert_eq!(put.body, b"BLENDER");
+        sleep(Duration::from_millis(150)).await;
+        put.bytes(200, "", b"").await?;
+        let confirm = server
+            .accept(&format!("POST /v1/scenes/{SMALL_HASH}/confirm"))
+            .await?;
+        sleep(Duration::from_millis(150)).await;
+        confirm
+            .answer(200, json!({"sha256":SMALL_HASH,"state":"ready"}))
+            .await
+    };
+    let (result, wire_result) = tokio::join!(api.upload_scene(&path), serve);
+    assert_eq!(result?.state, SceneState::Ready);
+    wire_result?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn range_ignored_restarts_the_digest_and_counts_replayed_bytes_as_activity() -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?.with_deadline(Duration::from_millis(1400));
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("image");
+    let download = blob(&server.url)?;
+    let serve = async {
+        let mut first = server.accept("GET /raw?signature=secret").await?;
+        first
+            .stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nzz")
+            .await?;
+        first.stream.shutdown().await?;
+        let mut second = server.accept("GET /raw?signature=secret").await?;
+        assert_eq!(
+            second.headers.get("range").map(String::as_str),
+            Some("bytes=2-")
+        );
+        second
+            .stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\na")
+            .await?;
+        sleep(Duration::from_millis(650)).await;
+        second.stream.write_all(b"bc").await?;
+        Test::Ok(())
+    };
+    let (result, wire_result) = tokio::join!(api.download(&download, &path, false), serve);
+    result?;
+    wire_result?;
+    assert_eq!(fs::read(path)?, b"abc");
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_storage_failures_exhaust_the_retry_window_without_leaving_a_partial_file() -> Test
+{
+    let server = Server::start().await?;
+    let api = server.api()?.with_deadline(Duration::from_secs(2));
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("image");
+    let download = blob(&server.url)?;
+    let serve = async {
+        for _ in 0..2 {
+            server
+                .accept("GET /raw?signature=secret")
+                .await?
+                .bytes(503, "", b"")
+                .await?;
+        }
+        Test::Ok(())
+    };
+    let (result, wire_result) = tokio::join!(api.download(&download, &path, false), serve);
+    wire_result?;
+    assert!(matches!(result, Err(ClientError::DeadlineExceeded)));
+    assert_eq!(fs::read_dir(folder.path())?.count(), 0);
+    Ok(())
+}

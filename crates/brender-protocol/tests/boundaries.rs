@@ -279,3 +279,97 @@ fn worker_validation_checks_text_after_rust_side_edits() -> TestResult {
     assert_eq!(end.validate(), Err("text exceeds character limit"));
     Ok(())
 }
+
+#[test]
+fn frame_page_accepts_extensions_without_exposing_nested_signed_urls() -> TestResult {
+    use brender_protocol::client::FrameList;
+
+    let url = "https://storage.invalid/file?signature=sensitive";
+    let page: FrameList = serde_json::from_value(json!({
+        "frames":[{"number":3,"state":"done","future":true,"download":{
+            "url":url,"size":10,"md5":"a".repeat(32),"extra":7
+        }}],
+        "next_after":3,"new_field":"ignored"
+    }))?;
+    let frame = page.frames.first().ok_or("missing frame")?;
+    assert_eq!(page.next_after, Some(frame.number));
+    let download = frame.download.as_ref().ok_or("missing download")?;
+    assert_eq!(download.url.expose().as_ref(), url);
+    for rendered in [
+        format!("{page:?}"),
+        format!("{page}"),
+        format!("{frame:?}"),
+        format!("{frame}"),
+    ] {
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(!rendered.contains("storage.invalid"));
+        assert!(!rendered.contains("sensitive"));
+    }
+    Ok(())
+}
+
+#[test]
+fn job_and_session_accept_future_fields_but_enforce_known_wire_types() -> TestResult {
+    use brender_protocol::client::{JobAnswer, SessionAnswer, SessionState, WaitingReason};
+
+    let workspace = "demo";
+    let image = json!({"slot":1,"digest":format!("sha256:{}","b".repeat(64)),
+        "worker_protocol":4,"blender_version":"5.3.1","extra":null});
+    let cost = json!({"settled_nano_usd":0,"reserved_nano_usd":2,"extra":"ok"});
+    let mut job = json!({
+        "job_id":"job-aaaaaaaaaaaaaaaaaaaa","project_id":workspace,"pool":"east",
+        "created_at":"2026-01-01T00:00:00Z","cursor":"a","image":image,"cost":cost,
+        "scene_sha256":"a".repeat(64),"format":"exr","extra":false,
+        "state":"queued","waiting":"waiting_for_capacity",
+        "frames":{"total":3,"done":1,"failed":0,"skipped":0,"extra":true}
+    });
+    let queued: JobAnswer = serde_json::from_value(job.clone())?;
+    assert_eq!(queued.waiting, Some(WaitingReason::WaitingForCapacity));
+    *job.pointer_mut("/frames/total").ok_or("missing progress")? = json!(0);
+    rejects::<JobAnswer>(job, "Positive below minimum")?;
+
+    let mut session = json!({
+        "session_id":"ses-aaaaaaaaaaaaaaaaaaaa","project_id":workspace,"pool":"east",
+        "created_at":"2026-01-01T00:00:00Z","cursor":"b","image":image,"cost":cost,
+        "scene_sha256":"a".repeat(64),"minutes":15,"generation":2,"state":"ready","extra":true
+    });
+    let ready: SessionAnswer = serde_json::from_value(session.clone())?;
+    assert_eq!(ready.state, SessionState::Ready);
+    assert_eq!(ready.pending, Vec::new());
+    *session.get_mut("generation").ok_or("missing generation")? = json!("2");
+    rejects::<SessionAnswer>(session, "expected i64")
+}
+
+#[test]
+fn health_and_key_answers_ignore_extensions_but_never_promote_a_key_to_metadata() -> TestResult {
+    use brender_protocol::client::{HealthAnswer, HealthStatus, KeyAnswer};
+
+    let health: HealthAnswer = serde_json::from_value(json!({
+        "version":"v1","worker_protocols":[4],"extra":"ignored"
+    }))?;
+    assert_eq!(health.status, HealthStatus::Ok);
+    rejects::<HealthAnswer>(
+        json!({"status":"broken","version":"v1","worker_protocols":[4]}),
+        "unknown variant `broken`",
+    )?;
+    let key: KeyAnswer = serde_json::from_value(json!({
+        "key_id":"abcdefghijkl","created_at":"2026-01-01T00:00:00Z",
+        "view":true,"key":"secret-marker","extra":true
+    }))?;
+    assert!(key.view);
+    assert!(!format!("{key:?}").contains("secret-marker"));
+    assert_eq!(serde_json::to_value(key)?.get("key"), None);
+    Ok(())
+}
+
+#[test]
+fn session_call_requires_a_positive_generation_and_forbids_poll_fields() -> TestResult {
+    use brender_protocol::worker::SessionCall;
+
+    rejects::<SessionCall>(
+        json!({"generation":1,"wait_seconds":3}),
+        "unknown field `wait_seconds`",
+    )?;
+    rejects::<SessionCall>(json!({"generation":0}), "Positive below minimum")?;
+    rejects::<SessionCall>(json!({}), "missing field `generation`")
+}
