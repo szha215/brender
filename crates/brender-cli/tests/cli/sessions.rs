@@ -8,9 +8,9 @@ use tokio::{
 
 use super::{HASH, LIMIT, Server, TIME, Test, finish, image, key, result};
 
-const SESSION: &str = "ses-bbbbbbbbbbbbbbbbbbbb";
+pub(super) const SESSION: &str = "ses-bbbbbbbbbbbbbbbbbbbb";
 
-fn session(state: &str) -> Value {
+pub(super) fn session(state: &str) -> Value {
     let workspace = "demo";
     json!({
         "project_id":workspace,"session_id":SESSION,"state":state,"pool":"east",

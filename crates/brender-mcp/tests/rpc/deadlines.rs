@@ -12,7 +12,7 @@ pub(super) async fn exceed_short_rpc_window() {
     advance(Duration::from_secs(50)).await;
 }
 
-async fn advance(duration: Duration) {
+pub(super) async fn advance(duration: Duration) {
     tokio::time::pause();
     tokio::time::advance(duration).await;
     tokio::time::resume();
@@ -59,7 +59,11 @@ async fn history_timeout_is_not_an_empty_history_or_a_lost_session() -> Test {
             ))
             .await?;
         expire_wait().await;
-        let (text, _) = rpc.success().await?;
+        let text = if tool == "stop_session" {
+            rpc.failure().await?
+        } else {
+            rpc.success().await?.0
+        };
         assert!(
             text.contains(SESSION) && text.contains("ended") && text.contains("unverified"),
             "{text}"
@@ -87,12 +91,13 @@ async fn accepted_stop_returns_stopping_on_deadline_and_warns_on_poll_failure() 
                 "GET /v1/sessions/{SESSION}?cursor=a&wait_seconds=25"
             ))
             .await?;
-        if let Some(code) = status {
+        let text = if let Some(code) = status {
             poll.bytes(code, b"").await?;
+            rpc.failure().await?
         } else {
             expire_wait().await;
-        }
-        let (text, _) = rpc.success().await?;
+            rpc.success().await?.0
+        };
         assert!(text.contains(SESSION) && text.contains("stopping") && text.contains("billing"));
         if status.is_some() {
             assert!(text.contains("[unauthorized]") && text.contains("retry stop_session"));

@@ -90,6 +90,7 @@ fn reconcile(outcome: StopOutcome) -> Result<(SessionAnswer, Report)> {
             }
             report.insert("commands", json!(commands_since_save))?;
             report.insert("lost_changes", json!(lost_changes))?;
+            let warnings = warnings.into_iter().map(String::from).collect();
             (session, report, warnings)
         }
     };

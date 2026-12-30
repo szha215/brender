@@ -1,7 +1,7 @@
 use super::{HASH, JOB, SESSION, Server, TIME, Test, job};
 use brender_client::{
     ANSWER_TIMEOUT, CallPolicy, ClientError, Overwrite, PictureDelivery, Retry, SettleMode,
-    StopOutcome, WaitOutcome,
+    StopOutcome, StopWarning, WaitOutcome,
 };
 use brender_protocol::client::{CommandAnswer, SessionState};
 use serde_json::{Value, json};
@@ -196,14 +196,15 @@ async fn stop_uses_final_save_boundary_and_reports_runs_and_incomplete_saves() -
             assert_eq!(warnings.len(), 0);
         } else {
             assert!(lost_changes.iter().map(|c| i64::from(c.sequence)).eq([4]));
-            for message in [
-                "packing error [redacted]",
-                "Session lost",
-                "Save cmd-5 has status interrupted",
-                "Commands ran",
-            ] {
-                assert!(warnings.iter().any(|w| w.contains(message)), "{warnings:?}");
-            }
+            assert_eq!(
+                warnings,
+                [
+                    StopWarning::FinalSaveMessage("packing error [redacted]".into()),
+                    StopWarning::Trusted("Session lost. Verify the last confirmed save.".into()),
+                    StopWarning::Trusted("Save cmd-5 has status interrupted.".into()),
+                    StopWarning::Trusted("Commands ran after the last confirmed save.".into()),
+                ]
+            );
         }
     }
     Ok(())
@@ -412,8 +413,8 @@ async fn reused_explicit_save_fetches_packing_output_without_inline_pictures() -
     assert_eq!(
         warnings,
         [
-            "missing texture [redacted]",
-            "Save cmd-3 has status failed."
+            StopWarning::PackingOutput("missing texture [redacted]".into()),
+            StopWarning::Trusted("Save cmd-3 has status failed.".into())
         ]
     );
     Ok(())

@@ -1,20 +1,20 @@
 use std::time::Duration;
 
 use brender_client::{BrenderApi, CallPolicy, ClientConfig, ClientError};
-use brender_protocol::{redact::redact_text, types::OperationId};
+use brender_protocol::types::OperationId;
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
     handler::server::common::reject_cursor,
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-        JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
-        Tool,
+        CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, JsonObject,
+        ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
     },
     service::RequestContext,
 };
 use schemars::{JsonSchema, generate::SchemaSettings};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::format;
 
@@ -37,6 +37,8 @@ pub struct Server {
     api: BrenderApi,
     transfers: BrenderApi,
     config: ClientConfig,
+    shutdown: CancellationToken,
+    pub auto_starts: TaskTracker,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -106,7 +108,7 @@ fn random_id() -> Result<OperationId, &'static str> {
 }
 
 impl Server {
-    pub fn new(config: ClientConfig) -> Result<Self, ClientError> {
+    pub fn new(config: ClientConfig, shutdown: CancellationToken) -> Result<Self, ClientError> {
         let transfers = BrenderApi::new(config.clone())?;
         let api = transfers.with_policy(CallPolicy {
             deadline: Some(TOOL_BUDGET),
@@ -116,6 +118,8 @@ impl Server {
             api,
             transfers,
             config,
+            shutdown,
+            auto_starts: TaskTracker::new(),
         })
     }
 
@@ -171,9 +175,7 @@ impl ServerHandler for Server {
         let result = self
             .dispatch(request, &ctx)
             .await
-            .unwrap_or_else(|message| {
-                CallToolResult::error(vec![ContentBlock::text(redact_text(&message))])
-            });
+            .unwrap_or_else(|message| format::failure(&message));
         Ok(result.into())
     }
 }

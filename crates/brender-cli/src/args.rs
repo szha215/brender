@@ -17,7 +17,7 @@ use crate::frames::Frames;
 #[command(
     version,
     about = "Send Blender scenes to a render service and fetch the frames",
-    after_help = "Set BRENDER_API_URL and BRENDER_API_KEY or BRENDER_API_KEY_FILE.\nExit codes: 0 success, 1 failed or refused, 2 unavailable or timed out, 3 usage, configuration or authentication, 5 outcome unknown, 130 interrupted."
+    after_help = "Set BRENDER_API_URL and BRENDER_API_KEY or BRENDER_API_KEY_FILE.\nExit codes: 0 success, 1 failed or refused, 2 unavailable or timed out, 3 usage, configuration or authentication, 5 outcome unknown, 130 interrupted, 143 terminated (MCP on Unix)."
 )]
 pub struct Cli {
     #[arg(long, global = true, help = "Read a specific brender.toml")]
@@ -46,6 +46,14 @@ pub struct Output {
 
 #[derive(Subcommand)]
 pub enum Command {
+    #[command(about = "Serve MCP over stdin and stdout")]
+    Mcp,
+    #[command(flatten)]
+    Client(Box<ClientCommand>),
+}
+
+#[derive(Subcommand)]
+pub enum ClientCommand {
     #[command(about = "List pools in service order with availability and prices")]
     Pools,
     #[command(about = "Check client configuration and service readiness")]

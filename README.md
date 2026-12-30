@@ -1,47 +1,146 @@
 # brender
 
-`brender` is a headless Blender GPU render queue and interactive session engine.
-Its command-line interface and Model Context Protocol (MCP) server share one
-workflow. Open a scene, edit it in a live Blender session, inspect previews,
-then save the scene and submit its frames for batch rendering.
+`brender` sends packed Blender scenes to a GPU render service. Render a batch of
+frames, or open an interactive session to run Python, preview changes and save a
+new scene. One native binary provides the CLI and the Model Context Protocol
+(MCP) server. Both use the same configuration and HTTP client.
 
-The project is in development. This checkout contains the Rust client,
-protocol types, workspace tooling and [wire protocol test vectors](contracts/v4/README.md).
-It does not yet include a runnable render service.
+## Quick start
 
-## Client configuration
+You need Rust with rustup, a running service that supports
+[Client HTTP v1](docs/protocol-boundaries.md) and an API key. This repository
+includes the client and [protocol test vectors](contracts/v4/README.md).
+The render service runs separately.
 
-`brender_client::ClientConfig::load()` reads the file named by `BRENDER_CONFIG`.
-By default it looks for `brender/brender.toml` under `XDG_CONFIG_HOME` or
-`~/.config`. The file is optional when the environment supplies both the
-service address and key.
+### Build and connect
+
+From the repository root, build the binary and put it on your shell's path.
+Replace the example service address and key file with yours. Use HTTPS outside
+loopback and a regular, private key file (mode 0600 on Unix).
+
+```sh
+cargo build --release
+export PATH="$PWD/target/release:$PATH"
+brender init --api-url https://render.example.org --key-file ./api.key
+brender pools
+brender doctor
+```
+
+`brender init` writes a private `brender.toml` and prints an MCP configuration.
+The default file is `~/.config/brender/brender.toml` or
+`$XDG_CONFIG_HOME/brender/brender.toml`. Set `BRENDER_CONFIG` to use another file.
+Use `brender doctor --offline` to check configuration without contacting the service.
+
+### Choose a pool
+
+Use `--on` with a pool ID or a preset. To define a preset, edit the existing
+`default_target` line and add a `[targets]` table to the config. Use selectors
+from `brender pools` and keep the service and key settings above the table.
 
 ```toml
-api_url = "http://127.0.0.1:8680"
-api_key_file = "api.key"
 default_target = "draw"
 
 [targets]
 draw = ["mac-1", "gcp/l4"]
-final = ["gcp/pro6000"]
 ```
+
+`--on draw` tries the entries in order. If `mac-1` is offline, disabled or
+missing its worker image, the client reports the skip and selects the matching
+cloud pool. **Fallback can incur charges.** Use `--on mac-1` to pin that pool
+or `--auto` to use the service's priority order. Presets cannot reference
+other presets. If a selector is ambiguous, choose one of the reported pool IDs.
+
+### Render a batch
+
+Pack external assets into the scene first. This submits frames 1 through 24,
+waits for completion and downloads verified frames.
+
+```sh
+brender submit scene.blend --frames 1-24 --on draw --wait --to ./frames
+```
+
+Omit both `--wait` and `--to` to return after submission. Use the printed job
+ID as `$JOB` to manage the job. Choose the command you need.
+
+```sh
+brender status "$JOB"
+brender wait "$JOB" --timeout 300
+brender download "$JOB" --to ./frames
+brender cancel "$JOB"
+brender retry "$JOB"
+```
+
+A wait timeout leaves the job running. Cancellation keeps completed frames.
+Retry requests unfinished frames with the original placement unless overridden.
+
+### Work in a live session
+
+```sh
+brender session start scene.blend --on draw --minutes 30
+```
+
+Set `$SESSION` to the returned ID. Use the latest generation from `status`
+for runs and saves (initially 1).
+
+```sh
+brender session status "$SESSION"
+brender session run "$SESSION" --generation 1 --code 'print(bpy.context.scene.name)' --render 1 --to ./preview
+brender session save "$SESSION" --generation 1
+brender session stop "$SESSION" --download-to ./final.blend
+```
+
+To recover a command result, use its printed command ID as `$COMMAND`. To
+retrieve a confirmed save, use its SHA-256 as `$HASH`.
+
+```sh
+brender session result "$SESSION" "$COMMAND" --to ./recovered
+brender scene download "$HASH" --to ./saved.blend
+```
+
+### Connect an MCP agent
+
+Add the snippet from `brender init` to the agent's MCP configuration. With the
+default config, use the example below. If `brender` is missing from the agent's
+`PATH`, set `command` to the absolute binary path, such as `/path/to/brender`.
+
+```json
+{
+  "mcpServers": {
+    "brender": { "command": "brender", "args": ["mcp"] }
+  }
+}
+```
+
+`brender mcp` reserves stdout for JSON-RPC. Omit `--json`, `--compact` and
+`--quiet`. Start with `pool_info` to check connectivity. **Closing the agent
+can leave sessions billing.** Save your changes, call `stop_session` and check
+`session_status` if the stop is uncertain.
+
+### Exit codes
+
+| Code | Meaning |
+| ---: | --- |
+| 0 | Done |
+| 1 | Failed or refused |
+| 2 | Unreachable, unavailable or timed out |
+| 3 | Authentication, configuration or usage error |
+| 5 | Outcome unknown |
+| 130 | Interrupted |
+| 143 | MCP terminated by SIGTERM on Unix |
+
+For an unknown outcome, check the reported ID before retrying. Reuse the
+same `--idempotency-key` for the same submission, retry or session start,
+or the same `--id` for a session command.
+
+## Client configuration
 
 `BRENDER_API_URL` takes precedence over `BRENDER_URL`, then `api_url`.
 Supply the key through `BRENDER_API_KEY`, then `BRENDER_API_KEY_FILE`, then
 the configuration file. Choose either `api_key_file` or inline `api_key`.
 Relative key paths in TOML resolve from the configuration file's directory.
-Use a regular file with mode 0600 on Unix. Key file symlinks are rejected.
-Use HTTPS outside loopback. Existing `default_pool` settings still work as
-an alias for `default_target`.
-
-Call `ClientConfig::resolve_target` with the result of `BrenderApi::list_pools`.
-Presets can contain pool selectors and cannot reference other presets.
-The client validates the whole preset, selects the first usable entry and
-reports which entries it skipped. In the example, `draw` can select a paid cloud
-pool if `mac-1` is disabled, offline or missing an image. Passing an exact
-pool ID directly preserves that choice. An inferred filter pins the GPU
-checked during selection. An ambiguous shorthand returns matching pool IDs.
-Online `doctor` checks the default and all presets.
+Key file symlinks are rejected. Existing `default_pool` settings still work
+as an alias for `default_target`. The file is optional when the environment
+supplies both the service address and key.
 
 ## Requests and waits
 
@@ -94,11 +193,6 @@ scripts/check.sh
 The script checks tracked paths, privacy, Rust source rules, formatting,
 Clippy, workspace tests, licensing and dependency policy. Run
 `scripts/test-privacy.sh` to test the privacy and path checks in isolation.
-
-## Benchmarks
-
-Verified results will be published here once measured on the Rust release
-binary, alongside the hardware, Blender version and workload used.
 
 ## License
 

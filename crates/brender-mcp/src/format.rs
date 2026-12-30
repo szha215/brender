@@ -1,6 +1,6 @@
 use std::{fmt::Write, sync::LazyLock};
 
-use brender_client::{ClientError, StopOutcome};
+use brender_client::{ClientError, StopOutcome, StopWarning};
 use brender_protocol::{
     client::{CommandAnswer, CommandSummary, LimitLeft, PoolsAnswer, SessionAnswer, SessionState},
     redact::{format_refusal, printable, redact_text},
@@ -30,6 +30,10 @@ static DIAGNOSTIC: Pattern =
 
 pub fn text(message: impl AsRef<str>) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(redact_text(message.as_ref()))])
+}
+
+pub fn failure(message: &str) -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(redact_text(message))])
 }
 
 pub fn error(error: ClientError) -> String {
@@ -327,15 +331,15 @@ pub fn stop(outcome: StopOutcome) -> CallToolResult {
             message.push_str("\nStill stopping.");
             if let Some(cause) = error {
                 let _ = write!(message, "\n{}", stop_uncertain(&s.session_id, cause));
-            } else {
-                message.push_str(" The service may continue billing. Check session_status.");
+                return failure(&message);
             }
+            message.push_str(" The service may continue billing. Check session_status.");
             text(message)
         }
         StopOutcome::EndedUnverified {
             session: s,
             error: cause,
-        } => text(format!(
+        } => failure(&format!(
             "{}\nChanges unverified. {}",
             session(&s),
             error(cause)
@@ -355,7 +359,19 @@ pub fn stop(outcome: StopOutcome) -> CallToolResult {
                 message.push_str("\nNo unsaved commands reported");
             }
             for warning in warnings {
-                output(&mut message, &warning, "");
+                match warning {
+                    StopWarning::Trusted(line) => {
+                        let _ = write!(message, "\n{line}");
+                    }
+                    StopWarning::FinalSaveMessage(value) => {
+                        message.push_str("\nfinal save reported:");
+                        output(&mut message, &value, "");
+                    }
+                    StopWarning::PackingOutput(value) => {
+                        message.push_str("\nNOT everything is in this save:");
+                        output(&mut message, &value, "");
+                    }
+                }
             }
             let mut result = text(message);
             result.is_error =

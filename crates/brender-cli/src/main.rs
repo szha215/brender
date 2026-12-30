@@ -3,9 +3,10 @@
 use std::{env, process::ExitCode};
 
 use brender_client::{BrenderApi, ClientConfig, ClientError, ConfigProblem, DoctorMode};
+use brender_mcp::McpError;
 use clap::Parser;
 
-use args::{Cli, Command};
+use args::{Cli, ClientCommand, Command};
 use output::{Exit, Report, diagnostic};
 
 mod args;
@@ -31,16 +32,39 @@ fn main() -> ExitCode {
             .into();
         }
     };
-    execute(cli)
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            diagnostic(&format!("brender: {error}"));
+            return Exit::Failed.into();
+        }
+    };
+    match cli.command {
+        Command::Mcp => {
+            let exit = runtime.block_on(mcp(cli));
+            runtime.shutdown_background();
+            exit.into()
+        }
+        Command::Client(command) => {
+            runtime.block_on(execute(*command, cli.output, cli.config, cli.api_url))
+        }
+    }
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn execute(cli: Cli) -> ExitCode {
+async fn execute(
+    command: ClientCommand,
+    output: args::Output,
+    config: Option<String>,
+    url: Option<String>,
+) -> ExitCode {
     tokio::select! {
-        result = run(cli.command, &cli.output, cli.config, cli.api_url) => cli.output.finish(result),
+        result = run(command, &output, config, url) => output.finish(result),
         signal = tokio::signal::ctrl_c() => {
             if let Err(error) = signal {
-                return cli.output.finish(Err(error.into()));
+                return output.finish(Err(error.into()));
             }
             diagnostic("brender: interrupted. Submitted jobs and sessions may still be running.");
             Exit::Interrupted.into()
@@ -48,29 +72,59 @@ async fn execute(cli: Cli) -> ExitCode {
     }
 }
 
+async fn mcp(cli: Cli) -> Exit {
+    if cli.output.json || cli.output.compact || cli.output.quiet {
+        diagnostic("brender mcp does not accept --json, --compact or --quiet");
+        return Exit::Usage;
+    }
+    let config = match load_config(cli.config.as_deref(), cli.api_url.as_deref()) {
+        Ok(config) => config,
+        Err(error) => {
+            diagnostic(&format!("brender mcp: {error}"));
+            return Exit::Usage;
+        }
+    };
+    match brender_mcp::serve_stdio(config).await {
+        Ok(()) => Exit::Done,
+        Err(error) => {
+            diagnostic(&format!("brender mcp: {error}"));
+            match error {
+                McpError::Interrupted => Exit::Interrupted,
+                McpError::Terminated => Exit::Terminated,
+                McpError::Client(error) => error.class().into(),
+                _ => Exit::Failed,
+            }
+        }
+    }
+}
+
+fn load_config(path: Option<&str>, url: Option<&str>) -> Result<ClientConfig> {
+    if path.is_some_and(|s| s.trim().is_empty()) {
+        return Err(ClientError::from(ConfigProblem::ReadConfig));
+    }
+    if url.is_some_and(|s| s.trim().is_empty()) {
+        return Err(ClientError::from(ConfigProblem::InvalidUrl));
+    }
+    ClientConfig::from_environment(|name| match name {
+        "BRENDER_CONFIG" if path.is_some() => path.map(str::to_owned),
+        "BRENDER_API_URL" if url.is_some() => url.map(str::to_owned),
+        _ => env::var(name).ok(),
+    })
+}
+
 async fn run(
-    command: Command,
+    command: ClientCommand,
     flags: &args::Output,
     path: Option<String>,
     url: Option<String>,
 ) -> Result {
     let connect = || {
-        if path.as_deref().is_some_and(|s| s.trim().is_empty()) {
-            return Err(ClientError::from(ConfigProblem::ReadConfig));
-        }
-        if url.as_deref().is_some_and(|s| s.trim().is_empty()) {
-            return Err(ClientError::from(ConfigProblem::InvalidUrl));
-        }
-        let config = ClientConfig::from_environment(|name| match name {
-            "BRENDER_CONFIG" if path.is_some() => path.clone(),
-            "BRENDER_API_URL" if url.is_some() => url.clone(),
-            _ => env::var(name).ok(),
-        })?;
+        let config = load_config(path.as_deref(), url.as_deref())?;
         Ok((BrenderApi::new(config.clone())?, config))
     };
     match command {
-        Command::Init(init) => commands::init::run(init, url, path),
-        Command::Doctor { offline } => {
+        ClientCommand::Init(init) => commands::init::run(init, url, path),
+        ClientCommand::Doctor { offline } => {
             let mode = if offline {
                 DoctorMode::Offline
             } else {
@@ -78,13 +132,13 @@ async fn run(
             };
             commands::doctor::run(connect().map(|(api, _)| api), mode).await
         }
-        Command::Pools => commands::pools::run(&connect()?.0).await,
-        Command::Scene(scene) => commands::scenes::run(&connect()?.0, scene).await,
-        Command::Job(job) => {
+        ClientCommand::Pools => commands::pools::run(&connect()?.0).await,
+        ClientCommand::Scene(scene) => commands::scenes::run(&connect()?.0, scene).await,
+        ClientCommand::Job(job) => {
             let (api, config) = connect()?;
             commands::jobs::run(&api, &config, flags, job).await
         }
-        Command::Session(session) => {
+        ClientCommand::Session(session) => {
             let (api, config) = connect()?;
             commands::sessions::run(&api, &config, flags, session).await
         }

@@ -18,6 +18,7 @@ pub enum Exit {
     Usage = 3,
     Unknown = 5,
     Interrupted = 130,
+    Terminated = 143,
 }
 
 impl From<ErrorClass> for Exit {

@@ -37,6 +37,23 @@ pub enum PictureDelivery {
     Omit,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum StopWarning {
+    Trusted(String),
+    FinalSaveMessage(String),
+    PackingOutput(String),
+}
+
+impl From<StopWarning> for String {
+    fn from(warning: StopWarning) -> Self {
+        match warning {
+            StopWarning::Trusted(message)
+            | StopWarning::FinalSaveMessage(message)
+            | StopWarning::PackingOutput(message) => message,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum StopOutcome {
     Stopping {
@@ -47,7 +64,7 @@ pub enum StopOutcome {
         session: SessionAnswer,
         commands_since_save: Vec<CommandSummary>,
         lost_changes: Vec<CommandSummary>,
-        warnings: Vec<String>,
+        warnings: Vec<StopWarning>,
     },
     EndedUnverified {
         session: SessionAnswer,
@@ -268,7 +285,7 @@ impl BrenderApi {
     async fn history_after_save(
         &self,
         session: &SessionAnswer,
-    ) -> Result<(Vec<CommandSummary>, Vec<String>)> {
+    ) -> Result<(Vec<CommandSummary>, Vec<StopWarning>)> {
         let mut warnings = Vec::new();
         let save = session.last_save.as_ref();
         let saved = save.map_or(0, |s| i64::from(s.last_sequence));
@@ -296,7 +313,7 @@ impl BrenderApi {
                 return Err(ClientError::Json);
             }
             if !answer.output.is_empty() {
-                warnings.push(redact_text(&answer.output));
+                warnings.push(StopWarning::PackingOutput(redact_text(&answer.output)));
             }
         }
         commands.retain(|s| i64::from(s.sequence) > saved);
@@ -308,29 +325,35 @@ impl StopOutcome {
     fn reconciled(
         session: SessionAnswer,
         commands_since_save: Vec<CommandSummary>,
-        mut warnings: Vec<String>,
+        mut warnings: Vec<StopWarning>,
     ) -> Self {
         let mut lost_changes = Vec::new();
         if !session.message.is_empty() {
-            warnings.push(redact_text(&session.message));
+            warnings.push(StopWarning::FinalSaveMessage(redact_text(&session.message)));
         }
         if session.state == SessionState::Lost {
-            warnings.push("Session lost. Verify the last confirmed save.".into());
+            warnings.push(StopWarning::Trusted(
+                "Session lost. Verify the last confirmed save.".into(),
+            ));
         }
         for command in &commands_since_save {
             match command.kind {
                 CommandKind::Run if command.started_at.is_some() => {
                     lost_changes.push(command.clone());
                 }
-                CommandKind::Save if command.state != CommandState::Done => warnings.push(format!(
-                    "Save {} has status {}.",
-                    command.command_id, command.state
-                )),
+                CommandKind::Save if command.state != CommandState::Done => {
+                    warnings.push(StopWarning::Trusted(format!(
+                        "Save {} has status {}.",
+                        command.command_id, command.state
+                    )));
+                }
                 _ => {}
             }
         }
         if !lost_changes.is_empty() {
-            warnings.push("Commands ran after the last confirmed save.".into());
+            warnings.push(StopWarning::Trusted(
+                "Commands ran after the last confirmed save.".into(),
+            ));
         }
         Self::Ended {
             session,

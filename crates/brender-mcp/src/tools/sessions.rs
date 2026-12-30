@@ -1,6 +1,8 @@
-use std::{collections::HashSet, path::Path, time::Duration};
+use std::{collections::HashSet, fmt::Write, path::Path, time::Duration};
 
-use brender_client::{ClientError, Placed, Placement, SettleMode, WaitOutcome, session_ended};
+use brender_client::{
+    ClientError, Placed, Placement, SettleMode, SkippedEntry, WaitOutcome, session_ended,
+};
 use brender_protocol::{
     client::{Provider, SessionAnswer, SessionRequest, SessionState},
     types::{Gpu, Label, OperationId, PoolId, Positive, Region, SessionId, Sha256},
@@ -57,17 +59,17 @@ pub(super) fn is_blend_path(path: &Path) -> bool {
 }
 
 impl Server {
-    async fn placement(&self, args: &Start) -> Result<Placement, String> {
+    async fn placement(&self, args: &Start) -> Result<(Placement, Vec<SkippedEntry>), String> {
         let filter = Placement::filter(args.provider, args.region.clone(), args.gpu.clone());
         if args.target.is_some() && (args.pool.is_some() || filter.is_some()) {
             return Err("Use target or explicit placement fields".into());
         }
         match (&args.pool, filter) {
             (Some(_), Some(_)) => Err("pool conflicts with placement filters".into()),
-            (Some(pool), None) => Ok(Placement::Pool(pool.clone())),
-            (None, Some(filter)) => Ok(filter),
+            (Some(pool), None) => Ok((Placement::Pool(pool.clone()), Vec::new())),
+            (None, Some(filter)) => Ok((filter, Vec::new())),
             (None, None) if args.target.is_none() && self.config.default_target.is_none() => {
-                Ok(Placement::Auto)
+                Ok((Placement::Auto, Vec::new()))
             }
             (None, None) => {
                 let pools = self.api.list_pools().await.map_err(format::error)?;
@@ -75,7 +77,7 @@ impl Server {
                     .config
                     .resolve_target(args.target.as_deref(), &pools)
                     .map_err(format::error)?;
-                Ok(resolved.placement)
+                Ok((resolved.placement, resolved.skipped))
             }
         }
     }
@@ -102,11 +104,14 @@ impl Server {
             .sha256)
     }
 
-    async fn prepare_start(&self, args: Start) -> Result<SessionRequest, String> {
+    async fn prepare_start(
+        &self,
+        args: Start,
+    ) -> Result<(SessionRequest, Vec<SkippedEntry>), String> {
         let ((Some(scene), None) | (None, Some(scene))) = (&args.scene, &args.scene_path) else {
             return Err("Give exactly one of scene or scene_path".into());
         };
-        let placement = self.placement(&args).await?;
+        let (placement, skipped) = self.placement(&args).await?;
         let mut request = SessionRequest {
             scene_sha256: self.scene_hash(scene).await?,
             minutes: Some(args.minutes.unwrap_or(DEFAULT_MINUTES.try_into()?)),
@@ -118,14 +123,13 @@ impl Server {
             gpu: None,
         };
         request.set_placement(placement)?;
-        Ok(request)
+        Ok((request, skipped))
     }
 
     pub(super) async fn start(&self, mut args: Start, ctx: &Context) -> Answer {
         let budget = args.wait_seconds.map_or(TOOL_BUDGET, |s| {
             Duration::from_secs(s.clamp(MIN_WAIT_SECONDS, MAX_WAIT_SECONDS).unsigned_abs())
         });
-        let until = Instant::now() + budget;
         let supplied = args.idempotency_key.take();
         let key = match &supplied {
             Some(key)
@@ -141,14 +145,23 @@ impl Server {
             }
             None => random_id()?.to_string(),
         };
-        let request = tokio::select! {
+        let cancelled = async {
+            tokio::select! {
+                () = ctx.ct.cancelled() => (),
+                () = self.shutdown.cancelled() => (),
+            }
+        };
+        tokio::pin!(cancelled);
+        let (request, skipped) = tokio::select! {
             biased;
-            () = ctx.ct.cancelled() => return Err("Cancelled before start".into()),
+            () = &mut cancelled => return Err("Cancelled before start".into()),
             result = self.prepare_start(args) => result?,
         };
-        if ctx.ct.is_cancelled() {
+        let _start = supplied.is_none().then(|| self.auto_starts.token());
+        if ctx.ct.is_cancelled() || self.shutdown.is_cancelled() {
             return Err("Cancelled before start".into());
         }
+        let until = Instant::now() + budget;
         let session = self.api.start_session(&request, &key).await.map_err(|error| {
             if error.is_outcome_unknown() {
                 format!("A session may be billing. Check session_status() or retry with idempotency_key='{key}'")
@@ -159,17 +172,22 @@ impl Server {
         let id = session.session_id.clone();
         tokio::select! {
             biased;
-            () = ctx.ct.cancelled() => {
+            () = cancelled => {
                 if supplied.is_none() {
                     self.api.stop_session(&id).await.map_err(|e| format::stop_uncertain(&id, e))?;
                 }
                 Err(format!("Start cancelled. Check session_status(session_id='{id}')"))
             }
-            result = self.await_open(session, until) => result,
+            result = self.await_open(session, until, &skipped) => result,
         }
     }
 
-    async fn await_open(&self, initial: SessionAnswer, until: Instant) -> Answer {
+    async fn await_open(
+        &self,
+        initial: SessionAnswer,
+        until: Instant,
+        skipped: &[SkippedEntry],
+    ) -> Answer {
         let id = &initial.session_id;
         let latest = if matches!(
             initial.state,
@@ -194,7 +212,11 @@ impl Server {
         } else {
             initial
         };
-        let mut result = format::text(format::session(&latest));
+        let mut message = format::session(&latest);
+        for entry in skipped {
+            let _ = write!(message, "\nskipped {entry}");
+        }
+        let mut result = format::text(message);
         result.is_error = Some(session_ended(latest.state));
         Ok(result)
     }

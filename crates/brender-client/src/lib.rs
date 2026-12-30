@@ -11,7 +11,8 @@ mod sessions;
 mod target;
 pub mod workflow;
 pub use workflow::{
-    PictureDelivery, SettleMode, StopOutcome, WaitOutcome, command_ended, session_ended,
+    PictureDelivery, SettleMode, StopOutcome, StopWarning, WaitOutcome, command_ended,
+    session_ended,
 };
 
 pub use api::{BrenderApi, CallPolicy, Retry};

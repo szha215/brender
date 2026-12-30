@@ -1,4 +1,5 @@
-use std::fs;
+use std::{fs, time::Duration};
+use tokio::io::AsyncWriteExt;
 
 use serde_json::{Value, json};
 
@@ -47,7 +48,7 @@ async fn pool_info_is_compact_and_discards_sensitive_fields() -> Test {
 }
 
 #[tokio::test]
-async fn preset_uploads_once_and_polls_until_ready() -> Test {
+async fn slow_upload_does_not_consume_the_session_open_wait() -> Test {
     let mut rpc = Rpc::open().await?;
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("scene.blend");
@@ -55,7 +56,7 @@ async fn preset_uploads_once_and_polls_until_ready() -> Test {
     rpc.call(
         "start_session",
         json!({"scene_path":path,"target":"draw","idempotency_key":"open-1",
-        "wait_seconds":120,"allow_scripts":true,"label":"shot 3"}),
+        "wait_seconds":45,"allow_scripts":true,"label":"shot 3"}),
     )
     .await?;
     rpc.accept("GET /v1/pools").await?.json(pools()).await?;
@@ -283,7 +284,11 @@ async fn status_reports_the_last_save_and_stop_flags_unsaved_changes() -> Test {
             assert_eq!(data.get("cost_usd"), Some(&json!(0.125)));
             assert_eq!(data.get("last_save"), Some(&json!(HASH)));
         } else {
-            assert!(text.contains("LOST:") && text.contains("  | packing warning [redacted]"));
+            assert!(text.contains("LOST:"));
+            assert!(
+                text.contains("\nNOT everything is in this save:\n  | packing warning [redacted]")
+            );
+            assert!(text.contains("\nCommands ran after the last confirmed save."));
         }
     }
     rpc.close().await
@@ -440,8 +445,12 @@ async fn offline_preset_entry_falls_through_and_unknown_targets_are_redacted() -
         serde_json::from_slice::<Value>(&start.body)?.get("pool"),
         Some(&json!("l4-east"))
     );
-    start.json(session("ready")).await?;
-    assert!(rpc.success().await?.0.contains(SESSION));
+    let mut ready = session("ready");
+    *ready.get_mut("pool").ok_or("pool")? = json!("l4-east");
+    start.json(ready).await?;
+    let (text, _) = rpc.success().await?;
+    assert!(text.contains(SESSION) && text.contains("pool l4-east"));
+    assert!(text.lines().any(|line| line == "skipped mac-1 (offline)"));
     rpc.call("start_session", json!({"scene":HASH,"target":key()}))
         .await?;
     rpc.accept("GET /v1/pools").await?.json(pools()).await?;
@@ -467,10 +476,75 @@ async fn lost_session_preserves_the_machine_warning_and_failed_save() -> Test {
         {"command_id":"latest","sequence":1,"generation":1,"kind":"save","state":"failed","submitted_at":TIME}
     ]})).await?;
     let message = rpc.failure().await?;
-    assert!(message.contains("  | final save interrupted\n  | [redacted]"));
+    assert!(message.contains("\nfinal save reported:\n  | final save interrupted\n  | [redacted]"));
     assert!(
-        message.contains("Session lost.") && message.contains("Save latest has status failed.")
+        message.contains("\nSession lost.") && message.contains("\nSave latest has status failed.")
     );
     assert!(!message.contains("No unsaved commands"));
     rpc.close().await
+}
+
+#[tokio::test]
+async fn eof_waits_for_the_unclaimed_session_stop_response() -> Test {
+    let (mut rpc, stop) = stopping_after_eof().await?;
+    super::deadlines::advance(Duration::from_secs(6)).await;
+    tokio::select! {
+        result = &mut rpc.server => return Err(format!("server exited before stop reply: {result:?}").into()),
+        () = tokio::time::sleep(Duration::from_millis(50)) => {}
+    }
+    stop.json(session("ended")).await?;
+    rpc.close().await
+}
+
+#[tokio::test]
+async fn stalled_stop_does_not_extend_the_shutdown_deadline() -> Test {
+    let (rpc, _stop) = stopping_after_eof().await?;
+    super::deadlines::advance(Duration::from_secs(11)).await;
+    let result = tokio::time::timeout(Duration::from_secs(1), rpc.server).await??;
+    assert!(matches!(result, Err(super::McpError::ShutdownTimeout)));
+    Ok(())
+}
+
+async fn stopping_after_eof() -> Test<(Rpc, super::Exchange)> {
+    let mut rpc = Rpc::open().await?;
+    rpc.call("start_session", json!({"scene":HASH})).await?;
+    rpc.accept("POST /v1/sessions")
+        .await?
+        .json(session("starting"))
+        .await?;
+    let _poll = rpc
+        .accept(&format!("GET /v1/sessions/{SESSION}?wait_seconds=25"))
+        .await?;
+    rpc.pipe.get_mut().shutdown().await?;
+    let stop = rpc
+        .accept(&format!("POST /v1/sessions/{SESSION}/stop"))
+        .await?;
+    Ok((rpc, stop))
+}
+
+#[tokio::test]
+async fn eof_during_creation_stops_only_the_auto_keyed_session() -> Test {
+    for key in [None, Some("existing")] {
+        let mut rpc = Rpc::open().await?;
+        rpc.call("start_session", json!({"scene":HASH,"idempotency_key":key}))
+            .await?;
+        let start = rpc.accept("POST /v1/sessions").await?;
+        rpc.pipe.get_mut().shutdown().await?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        start.json(session("ready")).await?;
+        if key.is_none() {
+            let route = format!("POST /v1/sessions/{SESSION}/stop");
+            let stop = tokio::select! {
+                request = rpc.accept(&route) => request?,
+                () = tokio::time::sleep(Duration::from_secs(2)) => return Err("no stop after EOF".into()),
+            };
+            stop.json(session("ended")).await?;
+        }
+        tokio::select! {
+            result = &mut rpc.server => result??,
+            request = rpc.listener.accept() => return Err(format!("unexpected request after EOF from {}",request?.1).into()),
+            () = tokio::time::sleep(super::LIMIT) => return Err("server did not shut down".into()),
+        }
+    }
+    Ok(())
 }
