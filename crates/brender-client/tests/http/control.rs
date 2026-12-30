@@ -20,7 +20,7 @@ fn status(report: &DoctorReport, id: &str) -> Test<Check> {
 use super::{HASH, JOB, SESSION, Server, TIME, Test, job, key};
 
 #[tokio::test]
-async fn environment_overrides_toml_and_diagnostics_never_echo_credentials() -> Test {
+async fn structured_bearer_key_overrides_toml_without_leaking_in_diagnostics() -> Test {
     let server = Server::start().await?;
     let config_file = tempfile::NamedTempFile::new()?;
     let file = config_file.path();
@@ -326,7 +326,7 @@ fn only_selected_key_sources_require_private_file_modes() -> Test {
         ));
         assert!(matches!(
             load(Some("bad".into())),
-            Err(ClientError::InvalidConfig(ConfigProblem::InvalidKey))
+            Err(ClientError::InvalidConfig(ConfigProblem::InvalidApiKey))
         ));
     }
     Ok(())
@@ -476,6 +476,46 @@ async fn doctor_reports_auth_and_every_target_using_one_pool_snapshot() -> Test 
         "first (offline)",
     ] {
         assert!(hint.contains(detail), "{hint}");
+    }
+    Ok(())
+}
+
+#[test]
+fn structured_keys_require_exact_segments_and_ascii_prefixes() -> Test {
+    let url = "https://example.com";
+    for prefix in ["a", "studio-123456789"] {
+        let config = ClientConfig::new(url, &format!("{prefix}_abcdef234567_{HASH}"))?;
+        assert!(!format!("{config:?}{config}").contains(HASH));
+    }
+    for invalid in [
+        format!("_aaaaaaaaaaaa_{HASH}"),
+        format!("123_aaaaaaaaaaaa_{HASH}"),
+        format!("-abc_aaaaaaaaaaaa_{HASH}"),
+        format!("UPPER_aaaaaaaaaaaa_{HASH}"),
+        format!("bad.name_aaaaaaaaaaaa_{HASH}"),
+        format!("studio-1234567890_aaaaaaaaaaaa_{HASH}"),
+        format!("prefix_too_long_over_16_chars_aaaaaaaaaaaa_{HASH}"),
+        format!("render team_aaaaaaaaaaaa_{HASH}"),
+        format!("render_{HASH}"),
+        format!("render_aaaaaaaaaaa1_{HASH}"),
+        format!("render_aaaaaaaaaaaa_{}", "A".repeat(64)),
+        format!(" {}", key()),
+        format!("{}\n", key()),
+        format!("{}_extra", key()),
+    ] {
+        assert!(matches!(
+            ClientConfig::new(url, &invalid),
+            Err(ClientError::InvalidConfig(ConfigProblem::InvalidApiKey))
+        ));
+        let from_env = ClientConfig::from_environment(|name| match name {
+            "BRENDER_API_URL" => Some(url.into()),
+            "BRENDER_API_KEY" => Some(invalid.clone()),
+            _ => None,
+        });
+        assert!(matches!(
+            from_env,
+            Err(ClientError::InvalidConfig(ConfigProblem::InvalidApiKey))
+        ));
     }
     Ok(())
 }

@@ -77,7 +77,7 @@ impl ClientConfig {
             .or_else(|| non_empty(&get, "BRENDER_URL"))
             .or(settings.api_url)
             .ok_or(ConfigProblem::MissingUrl)?;
-        let api_key = if let Some(key) = non_empty(&get, "BRENDER_API_KEY") {
+        let api_key = if let Some(key) = get("BRENDER_API_KEY").filter(|s| !s.trim().is_empty()) {
             validated_key(&key)?
         } else if let Some(path) = non_empty(&get, "BRENDER_API_KEY_FILE")
             .map(PathBuf::from)
@@ -112,13 +112,21 @@ impl ClientConfig {
 }
 
 fn validated_key(key: &str) -> Result<SecretString> {
-    let key = key.trim();
-    let (id, secret) = key
-        .strip_prefix("brender_")
-        .and_then(|s| s.split_once('_'))
-        .ok_or(ConfigProblem::InvalidKey)?;
-    KeyId::try_from(id).map_err(|_| ConfigProblem::InvalidKey)?;
-    Sha256::try_from(secret).map_err(|_| ConfigProblem::InvalidKey)?;
+    let mut parts = key.split('_');
+    let (Some(prefix), Some(id), Some(secret), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(ConfigProblem::InvalidApiKey.into());
+    };
+    let mut bytes = prefix.bytes();
+    if prefix.len() > 16
+        || !matches!(bytes.next(), Some(b'a'..=b'z'))
+        || !bytes.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+    {
+        return Err(ConfigProblem::InvalidApiKey.into());
+    }
+    KeyId::try_from(id).map_err(|_| ConfigProblem::InvalidApiKey)?;
+    Sha256::try_from(secret).map_err(|_| ConfigProblem::InvalidApiKey)?;
     Ok(SecretString::new(key.to_owned()))
 }
 
@@ -212,16 +220,20 @@ pub fn read_private_key(path: &Path) -> Result<SecretString> {
     #[cfg(not(unix))]
     let file = fs::File::open(path).map_err(|_| ConfigProblem::ReadKey)?;
     if private_file(&file)?.len() > MAX_KEY_BYTES {
-        return Err(ConfigProblem::InvalidKey.into());
+        return Err(ConfigProblem::InvalidApiKey.into());
     }
     let mut key = String::new();
     file.take(MAX_KEY_BYTES + 1)
         .read_to_string(&mut key)
         .map_err(|_| ConfigProblem::ReadKey)?;
     if key.len() as u64 > MAX_KEY_BYTES {
-        return Err(ConfigProblem::InvalidKey.into());
+        return Err(ConfigProblem::InvalidApiKey.into());
     }
-    validated_key(&key)
+    let key = key
+        .strip_suffix("\r\n")
+        .or_else(|| key.strip_suffix('\n'))
+        .unwrap_or(&key);
+    validated_key(key)
 }
 
 pub(crate) fn require_safe(url: &Url, origin: &Url) -> Result<()> {

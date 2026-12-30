@@ -3,10 +3,37 @@ use std::fs;
 use serde_json::{Value, json};
 use tokio::process::Child;
 
-use super::{HASH, Server, Test, finish, key};
+use super::{HASH, Server, Test, cli, finish, key};
 
 const JOB: &str = "job-aaaaaaaaaaaaaaaaaaaa";
 const SESSION: &str = "ses-bbbbbbbbbbbbbbbbbbbb";
+
+#[tokio::test]
+async fn init_references_a_structured_key_file_without_echoing_it_on_retry() -> Test {
+    let root = tempfile::tempdir()?;
+    let source = tempfile::NamedTempFile::new_in(root.path())?;
+    let dest = root.path().join("brender.toml");
+    fs::write(source.path(), format!("studio-2_aaaaaaaaaaaa_{HASH}\r\n"))?;
+    let mut init = cli();
+    init.env_remove("BRENDER_API_KEY")
+        .args(["init", "--key-file"])
+        .arg(source.path())
+        .arg("--output")
+        .arg(&dest);
+    for code in [0, 1] {
+        let output = finish(init.spawn()?, code).await?;
+        for stream in [&output.stdout, &output.stderr] {
+            assert!(!std::str::from_utf8(stream)?.contains(HASH));
+        }
+        if code == 1 {
+            assert!(std::str::from_utf8(&output.stderr)?.contains("destination exists"));
+        }
+    }
+    let settings = fs::read_to_string(dest)?;
+    assert!(settings.contains(&format!("api_key_file = {}", json!(source.path()))));
+    assert!(!settings.contains(HASH));
+    Ok(())
+}
 
 async fn unknown(child: Child, field: &str, flag: &str, id: &str) -> Test {
     let output = finish(child, 5).await?;

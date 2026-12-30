@@ -20,7 +20,7 @@ pub enum ConfigProblem {
     #[error("missing API key")]
     MissingKey,
     #[error("invalid API key")]
-    InvalidKey,
+    InvalidApiKey,
     #[error("choose either api_key or api_key_file")]
     ConflictingKeySources,
     #[error("could not read API key file")]

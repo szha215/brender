@@ -44,6 +44,28 @@ fn diagnostics_hide_credentials_and_cannot_move_the_cursor() -> Test {
 }
 
 #[test]
+fn structured_keys_are_redacted_without_changing_paths_or_identifiers() {
+    let digest = "af09".repeat(16);
+    let text = format!(
+        "brender_aaaaaaaaaaaa_{digest} render_aaaaaaaaaaaa_{digest} abc_bbbbbbbbbbbb_{digest} (STUDIO-2_234567ABCDEF_{digest})"
+    );
+    assert_eq!(
+        redact_text(&text),
+        "[redacted] [redacted] [redacted] ([redacted])"
+    );
+    let paths =
+        format!("render_output/scene_file_name.blend render_aaaaaaaaaaaa_{digest}.png.bak_suffix");
+    assert_eq!(
+        redact_text(&paths),
+        "render_output/scene_file_name.blend [redacted].png.bak_suffix"
+    );
+    let benign = format!(
+        "render_frame_index render_aaaaaaaaaaaa_{digest}_preview.png render_123456789012_{digest}"
+    );
+    assert_eq!(redact_text(&benign), benign);
+}
+
+#[test]
 fn generated_operations_are_distinct_valid_wire_ids() -> Test {
     let mut ids = std::collections::HashSet::new();
     for _ in 0..128 {

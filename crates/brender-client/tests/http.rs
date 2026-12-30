@@ -23,7 +23,7 @@ const HASH: &str = "a200b7348b45850355a6806f54cf74d14b7b0e21b2908025ffe8178de047
 const TIME: &str = "2026-01-01T00:00:00Z";
 
 fn key() -> String {
-    format!("brender_aaaaaaaaaaaa_{}", "1".repeat(64))
+    format!("render_aaaaaaaaaaaa_{}", "1".repeat(64))
 }
 
 struct Server {
