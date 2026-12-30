@@ -1,0 +1,103 @@
+mod common;
+use brender_protocol::runner::{Device, RunnerRequest, RunnerResult};
+use brender_worker::{Error, blender_process::BlenderProcess};
+use common::{Test, fake};
+use std::{path::Path, time::Duration};
+
+async fn start(mode: &'static str, dir: &Path) -> brender_worker::Result<BlenderProcess> {
+    BlenderProcess::start_in(&fake(mode, &dir.join("probe")), Device::Metal, dir).await
+}
+
+fn command(id: brender_protocol::types::Positive) -> RunnerRequest {
+    RunnerRequest::RunCode {
+        id,
+        code: "print()".into(),
+    }
+}
+
+#[tokio::test]
+async fn rejects_incompatible_or_oversized_handshake() -> Test {
+    let dir = tempfile::tempdir()?;
+    for mode in ["version", "oversize"] {
+        assert!(matches!(start(mode, dir.path()).await, Err(Error::Runner)));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn malformed_replies_terminate_channel_and_hide_payload() -> Test {
+    let dir = tempfile::tempdir()?;
+    for mode in ["wrong_id", "bad_error"] {
+        let mut runner = start(mode, dir.path()).await?;
+        let result = runner.request(Duration::from_secs(2), command).await;
+        assert_eq!(result, Err(Error::Runner));
+        assert!(runner.exited()?);
+        assert!(!format!("{result:?}").contains("hidden"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn deadline_kills_forked_descendant_and_reaps_leader() -> Test {
+    let dir = tempfile::tempdir()?;
+    let mut runner = start("hang", dir.path()).await?;
+    let home = runner.workspace().to_owned();
+    assert_eq!(
+        runner.request(Duration::from_millis(300), command).await,
+        Err(Error::Timeout)
+    );
+    assert!(runner.exited()?);
+    drop(runner);
+    assert!(!home.exists());
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(std::fs::read_to_string(dir.path().join("probe"))?, "forked");
+    Ok(())
+}
+
+#[tokio::test]
+async fn drains_invalid_utf8_flood_bounds_and_forgets_tail_then_quits() -> Test {
+    let dir = tempfile::tempdir()?;
+    let mut runner = start("flood", dir.path()).await?;
+    let reply = runner.request(Duration::from_secs(2), command).await?;
+    assert!(matches!(reply,RunnerResult::Code(c) if c.output=="printed"));
+    let lines = runner.last_output();
+    assert_eq!(lines.len(), 200);
+    assert!(lines.iter().all(|line| line.chars().count() <= 2000));
+    assert!(lines.last().is_some_and(|line| line == "last"));
+    runner.forget_output();
+    assert_eq!(runner.last_output().len(), 0);
+    let home = runner.workspace().to_owned();
+    runner.quit().await?;
+    assert!(!home.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn wrapper_environment_survives_and_cleanup_runs_once_even_on_failed_start() -> Test {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let dir = tempfile::tempdir()?;
+    for mode in ["environment", "drop", "stop", "version"] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let mut config = fake(mode, dir.path());
+        config.on_cleanup = Mutex::new(Some(Box::new(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+        })));
+        let process = BlenderProcess::start_in(&config, Device::Metal, dir.path()).await;
+        match mode {
+            "version" => assert!(matches!(process, Err(Error::Runner))),
+            "drop" => drop(process?),
+            "stop" => {
+                let mut runner = process?;
+                runner.stop().await?;
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+            }
+            _ => process?.quit().await?,
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+    Ok(())
+}
