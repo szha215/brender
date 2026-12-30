@@ -34,6 +34,30 @@ Use `brender doctor --offline` to check configuration without contacting the ser
 Use `brender ps` to see hosts, pools, workers and active jobs or sessions.
 Run `brender ps --watch` for live updates, or add `--json` or `--compact` for NDJSON.
 
+### Run a local server
+
+Bootstrap a ready-to-use local SQLite server with a Metal pool, default project
+and private key files in one command:
+
+```sh
+brender up --pool mac-1 --port 8680
+```
+
+Or run from an explicit settings TOML file and manage projects, keys, images,
+limits and pause state with `brender admin`:
+
+```sh
+brender server --settings ./settings.toml --new
+brender admin images use --pool mac-1
+brender admin projects create demo --name Demo
+brender admin keys create --host-pool mac-1 --save-to ./host.key
+brender admin keys create --project demo --scopes render session --save-to ./client.key
+brender admin status
+```
+
+Pass `--listen 127.0.0.1:8680` to `brender server` to bind loopback behind an
+HTTPS reverse proxy.
+
 ### Run a Metal host
 
 On Apple Silicon macOS, configure the service URL and a per-host key. Install

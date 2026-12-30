@@ -32,31 +32,66 @@ fn main() -> ExitCode {
             .into();
         }
     };
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            diagnostic(&format!("brender: {error}"));
-            return Exit::Failed.into();
-        }
-    };
     match cli.command {
+        Command::Server(args) => run_multi_thread(commands::server::run_server_cmd(args)),
+        Command::Up(args) => run_multi_thread(commands::server::run_up_cmd(args)),
         Command::Mcp => {
+            let runtime = build_current_thread();
+            let Some(runtime) = runtime else {
+                return Exit::Failed.into();
+            };
             let exit = runtime.block_on(mcp(cli));
             runtime.shutdown_background();
             exit.into()
         }
-        Command::Host(command) => runtime.block_on(commands::local::host(
-            command,
-            &cli.output,
-            cli.config.as_deref(),
-            cli.api_url.as_deref(),
-        )),
-        Command::Worker(command) => runtime.block_on(commands::local::worker(command)),
+        Command::Host(command) => {
+            let Some(runtime) = build_current_thread() else {
+                return Exit::Failed.into();
+            };
+            runtime.block_on(commands::local::host(
+                command,
+                &cli.output,
+                cli.config.as_deref(),
+                cli.api_url.as_deref(),
+            ))
+        }
+        Command::Worker(command) => {
+            let Some(runtime) = build_current_thread() else {
+                return Exit::Failed.into();
+            };
+            runtime.block_on(commands::local::worker(command))
+        }
         Command::Client(command) => {
+            let Some(runtime) = build_current_thread() else {
+                return Exit::Failed.into();
+            };
             runtime.block_on(execute(*command, cli.output, cli.config, cli.api_url))
+        }
+    }
+}
+
+fn build_current_thread() -> Option<tokio::runtime::Runtime> {
+    match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => Some(runtime),
+        Err(error) => {
+            diagnostic(&format!("brender: {error}"));
+            None
+        }
+    }
+}
+
+fn run_multi_thread(future: impl std::future::Future<Output = ExitCode>) -> ExitCode {
+    match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(future),
+        Err(error) => {
+            diagnostic(&format!("brender: {error}"));
+            Exit::Failed.into()
         }
     }
 }
@@ -147,6 +182,7 @@ async fn run(
         }
         ClientCommand::Pools => commands::pools::run(&connect()?.0).await,
         ClientCommand::Ps { watch } => return commands::ps::run(&connect()?.0, flags, watch).await,
+        ClientCommand::Admin(admin) => commands::admin::run(&connect()?.0, admin).await,
         ClientCommand::Scene(scene) => commands::scenes::run(&connect()?.0, scene).await,
         ClientCommand::Job(job) => {
             let (api, config) = connect()?;

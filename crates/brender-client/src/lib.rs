@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+mod admin;
 mod api;
 mod config;
 mod doctor;

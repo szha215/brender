@@ -1,0 +1,46 @@
+[package]
+name = "brender-server-local"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+base64 = "0.22"
+brender-core = { path = "../brender-core", version = "0.1.0" }
+brender-protocol = { path = "../brender-protocol", version = "0.1.0" }
+bytes = "1"
+flate2 = "1"
+form_urlencoded = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+getrandom = { version = "0.4", features = ["std"] }
+http = "1"
+http-body-util = "0.1"
+jiff = { version = "1", default-features = false, features = ["std", "serde", "tzdb-bundle-always"] }
+md-5 = { version = "0.11", default-features = false }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.11", default-features = false }
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["io"] }
+toml = "1"
+url = "2"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
+[dev-dependencies]
+brender-client = { path = "../brender-client", version = "0.1.0" }
+brender-host = { path = "../brender-host", version = "0.1.0" }
+brender-worker = { path = "../brender-worker", version = "0.1.0" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots-no-provider", "stream", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+tempfile = "3"
+
+[lints]
+workspace = true

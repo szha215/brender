@@ -11,9 +11,13 @@ use crate::wire::{
 use crate::{checked_struct, redacted_display};
 
 pub use crate::types::WaitSeconds;
+mod admin;
 mod answers;
 pub mod fleet;
+mod spend;
+pub use admin::*;
 pub use answers::*;
+pub use spend::*;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

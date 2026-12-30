@@ -1,0 +1,748 @@
+use std::collections::BTreeMap;
+
+use brender_core::{
+    limits::allowance_seconds,
+    models::{
+        Chunk, EndEvidence, EndReason, Ended, FrameState, Job, JobSpec, JobState, Outcome,
+        ProviderTimes, SceneState, StoredObject, TickTurn, UtcTime, Work, WorkerReport,
+        WorkerState,
+    },
+    scheduler::{self, Action, Launch as PlannedLaunch, Snapshot},
+    settings::Backend,
+    tokens::{TokenKind, hash_secret, new_operation_id, new_secret, new_worker_id, token_text},
+    transitions::{
+        chunks::LeaseId,
+        host::{LaunchOrder, Lookup},
+        jobs::chunks_of,
+        retention,
+        workers::{End, Launch, LaunchResult},
+    },
+};
+use serde::Serialize;
+
+use crate::{
+    error::{ServerError, ServerResult, fill_random},
+    services::Services,
+    sqlite::DueCleanup,
+    submission::CHUNKS_AT_ONCE,
+};
+
+const ROUNDS_IN_REQUEST: u64 = 2;
+
+pub fn run_tick(services: &Services, in_request: bool) -> ServerResult<()> {
+    let mut id_bytes = [0u8; 16];
+    fill_random(&mut id_bytes)?;
+    let tick_id = new_operation_id(id_bytes);
+    let started = services.now();
+    let mut turn = held_turn(services.state.begin_tick(&tick_id, started)?, &tick_id);
+    let mut rounds: u64 = 0;
+    while let Some(active) = turn {
+        rounds = rounds.saturating_add(1);
+        let round_result = run_round(services, &tick_id, &active);
+        if let Err(err) = round_result {
+            let _ = services
+                .state
+                .end_tick(&tick_id, active.round, false, services.now());
+            return Err(err);
+        }
+        let now = services.now();
+        let may_again = if in_request {
+            rounds < ROUNDS_IN_REQUEST
+        } else {
+            now.duration_since(started).as_secs()
+                < i64::try_from(services.settings.tick_turn_seconds).unwrap_or(120)
+        };
+        turn = held_turn(
+            services
+                .state
+                .end_tick(&tick_id, active.round, may_again, now)?,
+            &tick_id,
+        );
+    }
+    if !in_request {
+        run_cleanups(services)?;
+    }
+    Ok(())
+}
+
+fn held_turn(outcome: Outcome<TickTurn>, tick_id: &str) -> Option<TickTurn> {
+    match outcome {
+        Outcome::Done { value, .. } if value.tick_id.as_deref() == Some(tick_id) => Some(value),
+        _ => None,
+    }
+}
+
+fn run_round(services: &Services, tick_id: &str, turn: &TickTurn) -> ServerResult<()> {
+    let needs_replan = run_plan_pass(services, tick_id, turn)?;
+    if needs_replan {
+        let _ = run_plan_pass(services, tick_id, turn)?;
+    }
+    let after_snap = services.state.scheduler_snapshot(services.now())?;
+    for job in &after_snap.jobs {
+        if job.state == JobState::Finalising && job.leased_chunks.is_empty() {
+            finish_job(services, job)?;
+        }
+    }
+    Ok(())
+}
+
+fn run_plan_pass(services: &Services, tick_id: &str, turn: &TickTurn) -> ServerResult<bool> {
+    let mut snap = services.state.scheduler_snapshot(services.now())?;
+    let lookups = inspect_metal_pools(services, &mut snap)?;
+    let now = services.now();
+    let plan = scheduler::plan_tick(&services.settings, &snap, now)?;
+    let mut replan = false;
+    for action in plan.actions {
+        if execute_action(services, tick_id, turn, &snap, &lookups, action)? {
+            replan = true;
+        }
+    }
+    Ok(replan)
+}
+
+fn inspect_metal_pools(
+    services: &Services,
+    snap: &mut Snapshot,
+) -> ServerResult<BTreeMap<String, Lookup>> {
+    let mut lookups = BTreeMap::new();
+    let now = services.now();
+    for pool_cfg in &services.settings.pools {
+        if pool_cfg.backend != Backend::Metal {
+            continue;
+        }
+        if matches!(
+            services.state.host_list_active(&pool_cfg.pool_id, now)?,
+            Outcome::Done {
+                value: Lookup::CouldNotLook { .. },
+                ..
+            }
+        ) {
+            snap.unreadable.insert(pool_cfg.pool_id.clone());
+        }
+    }
+    let mut to_inspect: Vec<(String, String)> = snap
+        .workers
+        .iter()
+        .map(|w| (w.pool_id.clone(), w.worker_id.clone()))
+        .collect();
+    for pool in &snap.pools {
+        for wid in &pool.to_confirm {
+            to_inspect.push((pool.pool_id.clone(), wid.clone()));
+        }
+    }
+    for (pool_id, worker_id) in to_inspect {
+        if services
+            .settings
+            .pool(&pool_id)
+            .is_none_or(|cfg| cfg.backend != Backend::Metal)
+        {
+            continue;
+        }
+        if let Outcome::Done { value: lookup, .. } = services
+            .state
+            .host_lookup_worker(&pool_id, &worker_id, now)?
+        {
+            if let Some(evidence) = lookup_to_evidence(&lookup) {
+                snap.evidence.insert(worker_id.clone(), evidence);
+            }
+            if let Lookup::Active { execution_id, .. } = &lookup
+                && snap
+                    .workers
+                    .iter()
+                    .any(|w| w.worker_id == worker_id && w.execution_id.is_none())
+            {
+                let _ = services.state.record_launch(
+                    &worker_id,
+                    LaunchResult::Accepted(execution_id.clone()),
+                    now,
+                )?;
+            }
+            lookups.insert(worker_id, lookup);
+        }
+    }
+    Ok(lookups)
+}
+
+fn lookup_to_evidence(lookup: &Lookup) -> Option<EndEvidence> {
+    match lookup {
+        Lookup::Active { .. } => None,
+        Lookup::Ended(summary) => Some(match summary.started_at {
+            Some(started_at) => EndEvidence::Ended(Ended {
+                started_at,
+                ended_at: summary.ended_at,
+                provider_times: ProviderTimes::new(),
+            }),
+            None => EndEvidence::EndedWithoutStart,
+        }),
+        Lookup::NotThere { looked_at } => Some(EndEvidence::NotThere {
+            looked_at: *looked_at,
+            may_be_forgotten: false,
+        }),
+        Lookup::CouldNotLook {
+            reason,
+            saw_a_machine,
+        } => Some(EndEvidence::CouldNotLook {
+            reason: reason.clone(),
+            saw_a_machine: *saw_a_machine,
+        }),
+    }
+}
+
+fn execute_action(
+    services: &Services,
+    tick_id: &str,
+    turn: &TickTurn,
+    snap: &Snapshot,
+    lookups: &BTreeMap<String, Lookup>,
+    action: Action,
+) -> ServerResult<bool> {
+    let now = services.now();
+    match action {
+        Action::Launch(launch) => launch_worker(services, tick_id, turn, snap, &launch),
+        Action::AskToYield(kept) => {
+            let _ = services.state.ask_to_yield(kept)?;
+            Ok(true)
+        }
+        Action::DropKeptSlot { pool_id, worker_id } => {
+            let _ = services.state.drop_kept_slot(&pool_id, &worker_id)?;
+            Ok(true)
+        }
+        Action::RefuseSession {
+            session_id,
+            possible_minutes,
+            message,
+        } => {
+            let _ = services
+                .state
+                .refuse_session(&session_id, possible_minutes, message, now)?;
+            services.bell.ring(&session_id);
+            Ok(true)
+        }
+        Action::FailJob { job_id, failure } => {
+            let _ = services.state.fail_job(tick_id, &job_id, failure, now)?;
+            Ok(true)
+        }
+        Action::SetWaiting { job_id, reason } => {
+            let _ = services.state.set_job_waiting(&job_id, reason)?;
+            Ok(false)
+        }
+        Action::ExpireLease {
+            job_id,
+            index,
+            epoch,
+        } => {
+            let _ = services
+                .state
+                .expire_lease(&job_id, LeaseId { index, epoch }, now)?;
+            Ok(true)
+        }
+        Action::FinishJob(job_id) => {
+            if let Some(job) = services.state.read_job(&job_id)? {
+                finish_job(services, &job)?;
+            }
+            Ok(false)
+        }
+        Action::ResumeCreation(job_id) => {
+            resume_creation(services, &job_id)?;
+            Ok(true)
+        }
+        Action::CleanJob(_) | Action::CleanSession(_) | Action::CleanScene { .. } => Ok(false),
+        other => execute_worker_action(services, snap, lookups, other, now),
+    }
+}
+
+fn execute_worker_action(
+    services: &Services,
+    snap: &Snapshot,
+    lookups: &BTreeMap<String, Lookup>,
+    action: Action,
+    now: UtcTime,
+) -> ServerResult<bool> {
+    match action {
+        Action::MarkLost(worker_id) => {
+            let ended = matches!(lookups.get(&worker_id), Some(Lookup::Ended(_)));
+            if let Outcome::Done { value: worker, .. } =
+                services.state.mark_worker_lost(&worker_id, ended, now)?
+                && let Work::Session(sid) = &worker.work
+            {
+                services.bell.ring(sid);
+            }
+            Ok(true)
+        }
+        Action::Abandon(worker_id) => {
+            if let Some(evidence) = snap.evidence.get(&worker_id)
+                && let Outcome::Done { value: worker, .. } =
+                    services.state.abandon_worker(&worker_id, evidence, now)?
+                && let Work::Session(sid) = &worker.work
+            {
+                services.bell.ring(sid);
+            }
+            Ok(true)
+        }
+        Action::StartTimeout(wid) => {
+            end_worker_action(services, lookups, &wid, EndReason::StartTimeout, now)?;
+            Ok(true)
+        }
+        Action::NeverRegistered(wid) => {
+            end_worker_action(services, lookups, &wid, EndReason::NeverRegistered, now)?;
+            Ok(true)
+        }
+        Action::Stop(wid) => {
+            stop_worker_action(services, snap, lookups, &wid, now)?;
+            Ok(true)
+        }
+        Action::LookUp(wid) => {
+            if let Some(evidence) = snap.evidence.get(&wid) {
+                let _ = services.state.note_look(&wid, evidence, now)?;
+            }
+            Ok(false)
+        }
+        Action::Settle(wid) => {
+            settle_worker_action(services, snap, lookups, &wid, now)?;
+            Ok(true)
+        }
+        Action::Correct(wid) => {
+            correct_worker_action(services, snap, lookups, &wid, now)?;
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn end_worker_action(
+    services: &Services,
+    lookups: &BTreeMap<String, Lookup>,
+    worker_id: &str,
+    reason: EndReason,
+    now: UtcTime,
+) -> ServerResult<()> {
+    let machine_ended = matches!(lookups.get(worker_id), Some(Lookup::Ended(_)));
+    let end = End {
+        reason,
+        report: WorkerReport::default(),
+        machine_ended,
+    };
+    if let Outcome::Done { value: worker, .. } = services.state.end_worker(worker_id, &end, now)?
+        && let Work::Session(sid) = &worker.work
+    {
+        services.bell.ring(sid);
+    }
+    Ok(())
+}
+
+fn stop_worker_action(
+    services: &Services,
+    snap: &Snapshot,
+    lookups: &BTreeMap<String, Lookup>,
+    worker_id: &str,
+    now: UtcTime,
+) -> ServerResult<()> {
+    let Some(worker) = snap.workers.iter().find(|w| w.worker_id == worker_id) else {
+        return Ok(());
+    };
+    if let Some(exec_id) = &worker.execution_id {
+        let _ = services.state.host_cancel(&worker.pool_id, exec_id, now)?;
+    }
+    let reason = if snap.controls.paused && snap.controls.stop_workers {
+        EndReason::Paused
+    } else if now >= worker.latest_end_at {
+        EndReason::TimeLimit
+    } else {
+        match &worker.work {
+            Work::Job(_) => EndReason::JobEnded,
+            Work::Session(_) => EndReason::Stopped,
+        }
+    };
+    end_worker_action(services, lookups, worker_id, reason, now)
+}
+
+fn settle_worker_action(
+    services: &Services,
+    snap: &Snapshot,
+    lookups: &BTreeMap<String, Lookup>,
+    worker_id: &str,
+    now: UtcTime,
+) -> ServerResult<()> {
+    let Some(worker) = snap.workers.iter().find(|w| w.worker_id == worker_id) else {
+        return Ok(());
+    };
+    if let Some(Lookup::Active { execution_id, .. }) = lookups.get(worker_id) {
+        let _ = services
+            .state
+            .host_cancel(&worker.pool_id, execution_id, now)?;
+        return Ok(());
+    }
+    if matches!(
+        lookups.get(worker_id),
+        Some(Lookup::CouldNotLook { .. } | Lookup::NotThere { .. })
+    ) && let Some(exec_id) = &worker.execution_id
+    {
+        let _ = services.state.host_cancel(&worker.pool_id, exec_id, now)?;
+    }
+    if let Some(evidence) = snap.evidence.get(worker_id) {
+        let _ = services.state.settle_worker(worker_id, evidence, now)?;
+    }
+    Ok(())
+}
+
+fn correct_worker_action(
+    services: &Services,
+    snap: &Snapshot,
+    lookups: &BTreeMap<String, Lookup>,
+    worker_id: &str,
+    now: UtcTime,
+) -> ServerResult<()> {
+    if matches!(lookups.get(worker_id), Some(Lookup::CouldNotLook { .. })) {
+        if let Some(worker) = services.state.read_worker(worker_id)?
+            && let Some(exec_id) = &worker.execution_id
+        {
+            let _ = services.state.host_cancel(&worker.pool_id, exec_id, now)?;
+        }
+        return Ok(());
+    }
+    if let Some(evidence) = snap.evidence.get(worker_id) {
+        let _ = services
+            .state
+            .correct_settlement(worker_id, evidence, now)?;
+    }
+    Ok(())
+}
+
+fn launch_target(
+    services: &Services,
+    snap: &Snapshot,
+    work: &Work,
+) -> ServerResult<Option<(u8, String, String)>> {
+    match work {
+        Work::Job(job_id) => Ok(services
+            .state
+            .read_job_spec(job_id)?
+            .map(|spec| (spec.image.slot, spec.image.digest, spec.api_url))),
+        Work::Session(session_id) => Ok(snap
+            .sessions
+            .iter()
+            .find(|s| s.session_id == *session_id)
+            .map(|s| (s.image.slot, s.image.digest.clone(), s.api_url.clone()))),
+    }
+}
+
+fn launch_worker(
+    services: &Services,
+    tick_id: &str,
+    turn: &TickTurn,
+    snap: &Snapshot,
+    action: &PlannedLaunch,
+) -> ServerResult<bool> {
+    let Some((image_slot, image_digest, api_url)) = launch_target(services, snap, &action.work)?
+    else {
+        return Ok(false);
+    };
+    let (mut wid_bytes, mut sec_bytes) = ([0u8; 13], [0u8; 32]);
+    fill_random(&mut wid_bytes)?;
+    fill_random(&mut sec_bytes)?;
+    let worker_id = new_worker_id(wid_bytes);
+    let secret = new_secret(sec_bytes);
+    let launch = Launch {
+        tick_id,
+        worker_id: &worker_id,
+        start_token_hash: brender_core::models::SecretString::new(hash_secret(secret.expose())),
+        minimum_seconds: action.minimum_seconds,
+        work: action.work.clone(),
+    };
+    let Outcome::Done { value: worker, .. } =
+        services.state.reserve_worker(launch, services.now())?
+    else {
+        return Ok(true);
+    };
+    if worker.state != WorkerState::Launching
+        || turn.expires_at.is_none_or(|end| services.now() >= end)
+    {
+        return Ok(false);
+    }
+    let accepted = dispatch_metal_order(
+        services,
+        &worker,
+        image_slot,
+        image_digest,
+        api_url,
+        &secret,
+    )?;
+    if let Work::Session(sid) = &action.work {
+        services.bell.ring(sid);
+    }
+    Ok(!accepted)
+}
+
+fn dispatch_metal_order(
+    services: &Services,
+    worker: &brender_core::models::Worker,
+    image_slot: u8,
+    image_digest: String,
+    api_url: String,
+    secret: &brender_core::models::SecretString,
+) -> ServerResult<bool> {
+    let Some(pool_cfg) = services.settings.pool(&worker.pool_id) else {
+        return Ok(false);
+    };
+    if pool_cfg.backend != Backend::Metal {
+        return Ok(false);
+    }
+    let mut exec_bytes = [0u8; 16];
+    fill_random(&mut exec_bytes)?;
+    let timeout = worker
+        .time_limit_seconds
+        .saturating_add(allowance_seconds(&services.settings, worker.work.kind()));
+    let exec_id = format!("hst-{}", new_operation_id(exec_bytes));
+    let order = LaunchOrder {
+        worker_id: worker.worker_id.clone(),
+        pool_id: worker.pool_id.clone(),
+        image_slot,
+        image_digest,
+        timeout_seconds: timeout,
+        api_url,
+        start_token: token_text(TokenKind::Start, &worker.worker_id, secret),
+    };
+    let result =
+        match services
+            .state
+            .host_launch(&worker.pool_id, order, exec_id, services.now())?
+        {
+            Outcome::Done { value: id, .. } => LaunchResult::Accepted(id),
+            Outcome::Refused(detail) => LaunchResult::NotAccepted {
+                message: detail.message,
+                allowance_full: false,
+            },
+        };
+    let cancel_id = match &result {
+        LaunchResult::Accepted(id) => Some(id.clone()),
+        _ => None,
+    };
+    let accepted = cancel_id.is_some();
+    let recorded = services
+        .state
+        .record_launch(&worker.worker_id, result, services.now())?;
+    if matches!(recorded, Outcome::Refused(_))
+        && let Some(id) = cancel_id
+    {
+        let _ = services
+            .state
+            .host_cancel(&worker.pool_id, &id, services.now())?;
+        return Ok(false);
+    }
+    Ok(accepted)
+}
+
+fn resume_creation(services: &Services, job_id: &str) -> ServerResult<()> {
+    let Some(spec) = services.state.read_job_spec(job_id)? else {
+        return Ok(());
+    };
+    let chunks = chunks_of(&spec)?;
+    for batch in chunks.chunks(CHUNKS_AT_ONCE) {
+        let _ = services.state.add_chunks(job_id, batch)?;
+    }
+    let _ = services.state.queue_job(job_id)?;
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct ManifestFile<'a> {
+    version: u64,
+    job_id: &'a str,
+    outcome: JobState,
+    failure: &'a Option<brender_core::models::JobFailure>,
+    scene_sha256: &'a str,
+    pool_id: &'a str,
+    image: &'a brender_core::models::PinnedImage,
+    render: &'a brender_core::models::RenderSettings,
+    frames: Vec<ManifestFrameRow<'a>>,
+}
+
+#[derive(Serialize)]
+struct ManifestFrameRow<'a> {
+    number: brender_core::models::FrameNumber,
+    state: FrameState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    object: Option<&'a StoredObject>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parts: Option<&'a brender_core::models::FrameParts>,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    error: &'a str,
+}
+
+pub fn finish_job(services: &Services, job: &Job) -> ServerResult<()> {
+    let Some(outcome) = job.outcome else {
+        return Ok(());
+    };
+    let Some(spec) = services.state.read_job_spec(&job.job_id)? else {
+        return Ok(());
+    };
+    let chunks = read_all_chunks(services, &spec)?;
+    let frame_map: BTreeMap<_, _> = chunks
+        .iter()
+        .flat_map(|c| c.frames.iter())
+        .map(|f| (f.number, f))
+        .collect();
+    let frames = spec
+        .frames
+        .iter()
+        .map(|&number| manifest_frame_row(number, frame_map.get(&number).copied()))
+        .collect();
+    let manifest = ManifestFile {
+        version: 1,
+        job_id: &job.job_id,
+        outcome,
+        failure: &job.failure,
+        scene_sha256: &spec.scene_sha256,
+        pool_id: &spec.pool_id,
+        image: &spec.image,
+        render: &spec.render,
+        frames,
+    };
+    let bytes =
+        serde_json::to_vec(&manifest).map_err(|e| ServerError::StoreUnavailable(e.to_string()))?;
+    let stored = services
+        .blobs
+        .write(&format!("jobs/{}/manifest.json", job.job_id), &bytes)?;
+    let _ = services
+        .state
+        .finish_job(&job.job_id, stored, services.now())?;
+    Ok(())
+}
+
+fn manifest_frame_row(
+    number: brender_core::models::FrameNumber,
+    frame: Option<&brender_core::models::Frame>,
+) -> ManifestFrameRow<'_> {
+    match frame {
+        None => ManifestFrameRow {
+            number,
+            state: FrameState::Skipped,
+            object: None,
+            parts: None,
+            error: "",
+        },
+        Some(f) if f.state == FrameState::Missing => ManifestFrameRow {
+            number,
+            state: FrameState::Skipped,
+            object: None,
+            parts: None,
+            error: "",
+        },
+        Some(f) if f.result.is_some() => ManifestFrameRow {
+            number,
+            state: f.state,
+            object: f.result.as_ref().map(|r| &r.object),
+            parts: f.result.as_ref().and_then(|r| r.parts.as_ref()),
+            error: "",
+        },
+        Some(f) => ManifestFrameRow {
+            number,
+            state: f.state,
+            object: None,
+            parts: None,
+            error: &f.last_error,
+        },
+    }
+}
+
+pub fn read_all_chunks(services: &Services, spec: &JobSpec) -> ServerResult<Vec<Chunk>> {
+    let count = spec.frames.len().div_ceil(spec.chunk_frames);
+    let indexes: Vec<u64> = (0..count).filter_map(|i| u64::try_from(i).ok()).collect();
+    let mut out = Vec::new();
+    for batch in indexes.chunks(CHUNKS_AT_ONCE) {
+        out.extend(services.state.read_chunks(&spec.job_id, batch)?);
+    }
+    Ok(out)
+}
+
+fn run_cleanups(services: &Services) -> ServerResult<()> {
+    let items = services.state.list_due_cleanups(services.now(), 50)?;
+    for due in items {
+        match due {
+            DueCleanup::Job(job) => clean_job(services, &job)?,
+            DueCleanup::Session(session) => clean_session(services, &session.session_id)?,
+            DueCleanup::Scene(scene) => clean_scene(services, &scene)?,
+        }
+    }
+    Ok(())
+}
+
+fn clean_job(services: &Services, job: &Job) -> ServerResult<()> {
+    let Some(spec) = services.state.read_job_spec(&job.job_id)? else {
+        return Ok(());
+    };
+    let now = services.now();
+    let prefix = format!("jobs/{}/", job.job_id);
+    if retention::frames_are_kept(job, &services.settings, now)? {
+        let keys = services.blobs.list_keys(&prefix)?;
+        let chunks = read_all_chunks(services, &spec)?;
+        for key in retention::leftovers(job, &chunks, &keys)? {
+            services.blobs.delete(&key)?;
+        }
+        let _ = services.state.job_files_deleted(&job.job_id, false, now)?;
+    } else {
+        let chunks = read_all_chunks(services, &spec)?;
+        let indexes: Vec<u64> = chunks
+            .iter()
+            .filter(|c| c.frames.iter().any(|f| !f.last_error.is_empty()))
+            .map(|c| c.index)
+            .collect();
+        for batch in indexes.chunks(20) {
+            let _ = services.state.clear_frame_errors(&job.job_id, batch, now)?;
+        }
+        for key in services.blobs.list_keys(&prefix)? {
+            services.blobs.delete(&key)?;
+        }
+        let _ = services.state.job_files_deleted(&job.job_id, true, now)?;
+    }
+    Ok(())
+}
+
+fn clean_session(services: &Services, session_id: &str) -> ServerResult<()> {
+    let mut after = 0;
+    loop {
+        let cmds = services.state.list_commands(session_id, after, 20, false)?;
+        if cmds.is_empty() {
+            break;
+        }
+        if let Some(last) = cmds.last() {
+            after = last.sequence;
+        }
+        let ids: Vec<String> = cmds.into_iter().map(|c| c.command_id).collect();
+        let _ = services
+            .state
+            .clear_command_texts(session_id, &ids, services.now())?;
+    }
+    let prefix = format!("sessions/{session_id}/");
+    for key in services.blobs.list_keys(&prefix)? {
+        services.blobs.delete(&key)?;
+    }
+    let _ = services
+        .state
+        .session_files_deleted(session_id, services.now())?;
+    Ok(())
+}
+
+fn clean_scene(services: &Services, scene: &brender_core::models::Scene) -> ServerResult<()> {
+    let now = services.now();
+    let current = if scene.state == SceneState::Deleted {
+        scene.clone()
+    } else {
+        match services
+            .state
+            .mark_or_delete_scene(&scene.project_id, &scene.sha256, now)?
+        {
+            Outcome::Done { value, .. } => value,
+            Outcome::Refused(_) => return Ok(()),
+        }
+    };
+    if current.state == SceneState::Deleted {
+        services.blobs.delete(&current.upload_key)?;
+        let _ = services.state.scene_object_deleted(
+            &current.project_id,
+            &current.sha256,
+            &current.upload_key,
+        )?;
+    }
+    Ok(())
+}

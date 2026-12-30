@@ -4,14 +4,14 @@ use brender_client::Overwrite;
 use brender_protocol::{
     client::Provider,
     types::{
-        Camera, Dimension, Gpu, JobId, Label, OperationId, PoolId, Positive, Region, Samples,
-        SessionId, Sha256,
+        Camera, Dimension, Gpu, JobId, KeyId, Label, NanoUsd, OperationId, PoolId, Positive,
+        ProjectId, Region, Samples, SessionId, Sha256,
     },
     wire::{ImageFormat, RenderSettingsIn},
 };
-use clap::{Args, Parser, Subcommand, builder::TypedValueParser};
+use clap::{Args, Parser, Subcommand, ValueEnum, builder::TypedValueParser};
 
-use crate::frames::Frames;
+use crate::{commands::admin::parse_usd, frames::Frames};
 
 #[derive(Parser)]
 #[command(
@@ -49,12 +49,50 @@ pub struct Output {
 pub enum Command {
     #[command(about = "Serve MCP over stdin and stdout", defer(mcp_help))]
     Mcp,
+    #[command(about = "Run the local SQLite render service API")]
+    Server(ServerArgs),
+    #[command(about = "Bootstrap and run a ready-to-use local render server")]
+    Up(UpArgs),
     #[command(subcommand, about = "Run or pause this Mac's Metal pool")]
     Host(Host),
     #[command(subcommand, about = "Run a worker with scoped credentials")]
     Worker(Worker),
     #[command(flatten)]
     Client(Box<ClientCommand>),
+}
+
+#[derive(Args)]
+pub struct ServerArgs {
+    #[arg(long, value_name = "FILE", help = "Path to a settings TOML file")]
+    pub settings: Option<PathBuf>,
+    #[arg(long, help = "Begin an empty SQLite service")]
+    pub new: bool,
+    #[arg(
+        long,
+        value_name = "HOST:PORT",
+        help = "Override the TCP listen address"
+    )]
+    pub listen: Option<String>,
+}
+
+#[derive(Args)]
+pub struct UpArgs {
+    #[arg(long, default_value = "mac-1", help = "Metal pool ID")]
+    pub pool: PoolId,
+    #[arg(long, help = "TCP listen port (defaults to 8680)")]
+    pub port: Option<u16>,
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Directory for settings, SQLite DB, blobs and keys"
+    )]
+    pub data_dir: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "URL",
+        help = "Public URL advertised to hosts and clients"
+    )]
+    pub public_url: Option<String>,
 }
 
 #[derive(Args)]
@@ -120,6 +158,8 @@ pub enum ClientCommand {
     Init(Init),
     #[command(flatten)]
     Job(Job),
+    #[command(subcommand, about = "Manage projects, keys, limits, pause and images")]
+    Admin(Admin),
     #[command(subcommand, about = "Upload or inspect a scene")]
     Scene(Scene),
     #[command(subcommand, about = "Work with an interactive Blender session")]
@@ -245,6 +285,101 @@ pub struct Target {
     pub gpu: Option<Gpu>,
     #[arg(long, help = "Use the service's default priority order")]
     pub auto: bool,
+}
+
+#[derive(Subcommand)]
+pub enum Admin {
+    #[command(about = "Show limits, pools and workers")]
+    Status,
+    #[command(subcommand, about = "Manage projects")]
+    Projects(AdminProjects),
+    #[command(subcommand, about = "Manage API keys")]
+    Keys(AdminKeys),
+    #[command(subcommand, about = "Manage worker images")]
+    Images(AdminImages),
+    #[command(about = "Set daily and monthly spend limits")]
+    Limits {
+        #[arg(long, value_name = "USD", value_parser = parse_usd, help = "Daily limit in USD")]
+        daily: NanoUsd,
+        #[arg(long, value_name = "USD", value_parser = parse_usd, help = "Monthly limit in USD")]
+        monthly: NanoUsd,
+        #[arg(long, help = "Apply even if waiting work would end")]
+        even_if_work_ends: bool,
+    },
+    #[command(about = "Stop launching new workers")]
+    Pause {
+        #[arg(long, help = "Also stop currently running workers")]
+        now: bool,
+    },
+    #[command(about = "Resume launching workers")]
+    Resume,
+}
+
+#[derive(Subcommand)]
+pub enum AdminProjects {
+    #[command(about = "List all projects")]
+    List,
+    #[command(about = "Create a project")]
+    Create {
+        #[arg(help = "Project ID")]
+        project: ProjectId,
+        #[arg(long, help = "Display name")]
+        name: String,
+    },
+    #[command(about = "Set a project's preferred pool order")]
+    Pools {
+        #[arg(help = "Project ID")]
+        project: ProjectId,
+        #[arg(help = "Comma-separated pool IDs, or empty string to clear")]
+        pools: String,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum KeyScope {
+    Render,
+    Session,
+}
+
+#[derive(Subcommand)]
+pub enum AdminKeys {
+    #[command(about = "List all keys without secrets")]
+    List,
+    #[command(about = "Create an API key and save it to a private file")]
+    Create {
+        #[arg(long, conflicts_with_all = ["admin", "view", "host_pool"], help = "Project ID")]
+        project: Option<ProjectId>,
+        #[arg(long, conflicts_with_all = ["project", "view", "host_pool"], help = "Create an admin key")]
+        admin: bool,
+        #[arg(long, conflicts_with_all = ["project", "admin", "host_pool"], help = "Create a read-only view key")]
+        view: bool,
+        #[arg(long, conflicts_with_all = ["project", "admin", "view"], help = "Create a Metal host key for this pool")]
+        host_pool: Option<PoolId>,
+        #[arg(long, num_args = 1.., help = "Scopes for a project key")]
+        scopes: Vec<KeyScope>,
+        #[arg(
+            long,
+            value_name = "FILE",
+            help = "Destination path for the new private key"
+        )]
+        save_to: PathBuf,
+    },
+    #[command(about = "Revoke a key permanently")]
+    Revoke {
+        #[arg(help = "Key ID")]
+        key: KeyId,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum AdminImages {
+    #[command(about = "Make a local or Metal worker image the default of a pool")]
+    Use {
+        #[arg(help = "Container image (omit for a Metal pool)")]
+        image: Option<String>,
+        #[arg(long, help = "Pool ID")]
+        pool: PoolId,
+    },
 }
 
 #[derive(Subcommand)]

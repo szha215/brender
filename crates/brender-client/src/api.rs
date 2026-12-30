@@ -212,6 +212,12 @@ impl BrenderApi {
             .bearer_auth(self.config.api_key.expose())
     }
 
+    pub(crate) fn put_api(&self, path: &str) -> RequestBuilder {
+        self.client
+            .put(self.endpoint(path))
+            .bearer_auth(self.config.api_key.expose())
+    }
+
     pub(crate) fn keyed(&self, path: &str, key: &str) -> Result<RequestBuilder> {
         if !(1..=MAX_KEY_LENGTH).contains(&key.len()) || !key.bytes().all(|b| b.is_ascii_graphic())
         {

@@ -17,6 +17,7 @@ use crate::{
     args::{Create, Output, Target},
 };
 
+pub mod admin;
 pub mod doctor;
 pub mod init;
 pub mod jobs;
@@ -24,6 +25,7 @@ pub mod local;
 pub mod pools;
 pub mod ps;
 pub mod scenes;
+pub mod server;
 pub mod sessions;
 
 const WAIT_BUDGET: Duration = Duration::from_hours(24);
