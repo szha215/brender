@@ -1,4 +1,25 @@
+<div align="center">
+
 # brender
+
+*Fast, single-binary Blender GPU render queue, local Metal server, and MCP server for AI agents and studios.*
+
+[![CI](https://github.com/szha215/brender/actions/workflows/ci.yml/badge.svg)](https://github.com/szha215/brender/actions/workflows/ci.yml)
+[![Server & CLI: AGPL-3.0-or-later](https://img.shields.io/badge/Server%20%26%20CLI-AGPL--3.0--or--later-blue.svg)](LICENSES/AGPL-3.0-or-later.txt)
+[![Client & MCP: MIT](https://img.shields.io/badge/Client%20%26%20MCP-MIT-blue.svg)](LICENSES/MIT.txt)
+[![REUSE 3.3](https://img.shields.io/badge/REUSE-3.3%20compliant-brightgreen.svg)](REUSE.toml)
+[![Rust 1.101+](https://img.shields.io/badge/Rust-1.101%2B-orange.svg)](rust-toolchain.toml)
+[![Unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-success.svg)](Cargo.toml)
+
+[Highlights](#highlights) • [Quick Start](#quick-start) • [MCP Agent](#connect-an-mcp-agent) • [Benchmarks](#benchmarks) • [Architecture](#architecture) • [Contributing](#contributing)
+
+<br />
+
+<img src="docs/images/hotpot-hero.webp" alt="Steaming spicy hotpot 3D scene with marbled beef lifted by chopsticks, mushrooms, greens, and tofu, built iteratively via brender MCP and rendered on Apple Silicon Metal" width="820" />
+
+<p><em>Built iteratively via <code>brender mcp</code> and rendered on Apple Silicon Metal (Blender 5.3.1) — delivered as a <strong>98 KB WebP</strong> (<code>-92.1%</code> vs lossless PNG, SSIM <code>0.9975</code>).</em></p>
+
+</div>
 
 `brender` sends packed Blender scenes to a GPU render service. Render a batch of
 frames, or open an interactive session to run Python, preview changes and save a
@@ -7,6 +28,14 @@ server, a local SQLite render server (`brender up`, `brender server`,
 `brender admin`), the Metal host (`brender host`), and the worker
 (`brender worker`). The CLI and MCP server share the same configuration and
 HTTP client.
+
+## Highlights
+
+- **One 18.7 MB static-friendly binary** — CLI, MCP stdio server, local SQLite server (`brender up` / `server` / `admin`), Apple Silicon Metal host (`brender host`), GPU worker (`brender worker`), and live fleet monitor (`brender ps --watch`).
+- **Native AI-agent MCP loop** — 6 compact tools (`4,022` schema chars), built-in empty Cycles starter scene (`scene="blank"`), inline previews, and atomic `download_to` saving in a single call.
+- **84–99.5% less data over the wire** — user-selectable `png` (opaque-alpha stripped), `jpg` (metadata stripped), `webp` (pure-Rust lossy/alpha VP8), and `exr`, plus FastCDC content-defined chunked scene uploads and transparent Zstd compression.
+- **Built for spend & GPU safety** — atomic integer spend reservations before paid launches, fail-closed GPU verification (never silently falls back to CPU), sandboxed Blender execution (macOS Seatbelt + locked APFS clone / unprivileged Linux worker), and strict secret redaction.
+- **Zero `unsafe` Rust** — Edition 2024, `#![forbid(unsafe_code)]`, REUSE 3.3 compliant (AGPL-3.0-or-later server & CLI, MIT client/protocol/MCP libraries, process-isolated GPL-3.0-or-later Blender runner), `cargo-deny` audited.
 
 ## Quick start
 
@@ -64,8 +93,10 @@ HTTPS reverse proxy.
 ### Run a Metal host
 
 On Apple Silicon macOS, configure the service URL and a per-host key. Install
-Blender 5.3.1 and supply the external GPL runner directory. Run the first
-command in one terminal and use the others in a second terminal.
+Blender 5.3.1 and supply the external GPL-3.0-or-later `runtime/blender/`
+Blender runner — a separate process-isolated component — via `--runner` (see the
+[runner boundary decision](docs/adr/0003-gpl-runner-process-boundary.md)). Run
+the first command in one terminal and use the others in a second terminal.
 
 ```sh
 brender host run --pool mac-1 --runner ./runtime/blender/brender_runner
@@ -288,6 +319,15 @@ Blender startup still accounts for most of the time to open a session (about
 
 ## Architecture
 
+```mermaid
+flowchart LR
+    CLI["brender CLI"] --> API["Render Service (brender up / Cloud API)"]
+    MCP["AI Agent (brender mcp)"] --> API
+    API --> SQLite["State Store & Signed Blobs"]
+    API --> Host["Metal Host / Cloud Workers"]
+    Host --> Runner["Sandboxed Blender 5.3.1 (Runner JSONL v1)"]
+```
+
 One server schedules all pools in a deployment, whether the GPUs are on a
 single Mac, a local network, or a mix of local and cloud hosts. It deduplicates
 scenes by SHA-256 and reserves compute costs before launching paid workers.
@@ -296,8 +336,9 @@ Hosts start workers that supervise sandboxed Blender processes. Workers use
 scoped tokens and signed URLs. If a requested GPU is unavailable, the worker
 fails the render instead of silently switching to the CPU.
 
-See the [system architecture](docs/architecture.md) and
-[wire protocols](docs/protocol-boundaries.md) for the component boundaries.
+See the [system architecture](docs/architecture.md),
+[wire protocols](docs/protocol-boundaries.md), and [changelog](CHANGELOG.md)
+for component boundaries and release history.
 
 ## Contributing
 

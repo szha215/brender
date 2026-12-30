@@ -185,6 +185,17 @@ fn image() -> Value {
 }
 
 #[tokio::test]
+async fn version_flag_reports_brender_binary_name() -> Test {
+    let version = finish(cli().env_clear().arg("--version").spawn()?, 0).await?;
+    assert_eq!(
+        std::str::from_utf8(&version.stdout)?,
+        format!("brender {}\n", env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(version.stderr, b"");
+    Ok(())
+}
+
+#[tokio::test]
 async fn help_needs_no_config_and_usage_errors_are_redacted() -> Test {
     let help = finish(cli().env_clear().arg("--help").spawn()?, 0).await?;
     let text = std::str::from_utf8(&help.stdout)?;

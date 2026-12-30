@@ -91,8 +91,11 @@ the runner reports `used.device` as `CPU` or sets `used.test_only_cpu` to true.
 
 ## Raw byte transfers
 
-Stream scene and picture bytes without automatic decompression, including
-when `Content-Encoding` is set. Forward the exact signed upload headers.
-Enforce announced size bounds and verify the supplied MD5 and SHA-256
-digests before publishing a download. Publish atomically without overwriting
-an existing file. Failed or partial transfers must leave published files intact.
+Signed non-zstd blob transfers stream raw scene and picture bytes without
+automatic decompression, forwarding the exact signed upload headers.
+Optional `Accept-Encoding: zstd` and `Content-Encoding: zstd` on compressible
+blob downloads, large JSON responses, and FastCDC content-defined chunked
+scene uploads (`/v1/scenes/chunks/*`) enforce strict bounded decompression
+caps and verify the exact uncompressed size, MD5, and SHA-256 digests before
+publishing. Publish downloads atomically without overwriting an existing
+file. Failed or partial transfers must leave published files intact.

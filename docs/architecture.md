@@ -36,7 +36,7 @@ an idle worker, missing scene or zero balance could duplicate work or spend.
 | `brender-core` | Compute deterministic routing, frame chunks, leases, cleanup and ledger transitions without I/O. |
 | `brender-server-local` | Serve HTTP, persist state and blobs, and wake waiting tasks after state changes. |
 | `brender-host` | Poll for orders, start workers under an exclusive lock and verify PID, process group, start time and arguments before reaping an orphan. Keep active Macs awake and require explicit opt-in for idle wake locks. |
-| `brender-worker` | Supervise render and session processes, validate results, repack PNGs asynchronously up to 7680 × 4320, check JPEG sizes and transfer output using scoped credentials. |
+| `brender-worker` | Supervise render and session processes, validate results, asynchronously repack PNGs with lossless opaque-alpha stripping, encode pure-Rust WebP and losslessly strip JPEG metadata up to 7680 × 4320, and transfer output using scoped credentials. |
 | `brender-capture` | Capture bounded process output under supervisor control and isolate late writes from subsequent commands. |
 | `xtask` | Enforce the [Rust source rules](adr/0001-zero-comment-and-rust-hygiene.md) across the workspace. |
 

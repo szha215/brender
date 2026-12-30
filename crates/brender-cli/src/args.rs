@@ -15,6 +15,7 @@ use crate::{commands::admin::parse_usd, frames::Frames};
 
 #[derive(Parser)]
 #[command(
+    name = "brender",
     version,
     next_help_heading = "Global Options",
     about = "Send Blender scenes to a render service and fetch the frames",
