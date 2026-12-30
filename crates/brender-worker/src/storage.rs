@@ -141,7 +141,7 @@ impl Storage {
             return Err(Error::Integrity);
         }
         if hex(&digest.finalize()) != sha.as_ref() {
-            return Err(Error::Scene(FailureReason::SceneCorrupt));
+            return Err(Error::scene(FailureReason::SceneCorrupt, None));
         }
         file.flush().await?;
         file.set_permissions(std::fs::Permissions::from_mode(0o444))

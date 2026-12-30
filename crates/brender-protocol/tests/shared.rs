@@ -25,12 +25,40 @@ fn diagnostics_hide_credentials_and_cannot_move_the_cursor() -> Test {
         "X-Goog-Signature: secret",
         "x-amz-security-token=secret",
         "brender_id_secret",
+        "brender_abcdefghijkl_secret",
+        "BRENDER_ABCDEFGHIJKL_012345",
         "brw_id_secret",
         "brt_id_secret",
+        "BRENDER_API_KEY=supersecret",
         "ht\x1b[1mtp://secret",
         "\x1b]8;;https://secret\x07link",
     ] {
-        assert!(!redact_text(source).contains("secret"));
+        assert!(!redact_text(source).contains("secret"), "{source}");
+        assert!(!redact_text(source).contains("012345"), "{source}");
+    }
+    let env_usage =
+        "Set BRENDER_API_URL and BRENDER_API_KEY or BRENDER_API_KEY_FILE or BRENDER_SETTINGS_FILE";
+    assert_eq!(redact_text(env_usage), env_usage);
+    let more_env = "BRENDER_URL BRENDER_CONFIG";
+    assert_eq!(redact_text(more_env), more_env);
+    let custom_key = format!("custom-app_a2b3c4d5e6f7_{}", "a1b2".repeat(16));
+    assert_eq!(redact_text(&custom_key), "[redacted]");
+    assert_eq!(redact_text("brender_abcdefghijkl_012345"), "[redacted]");
+    assert_eq!(redact_text("BRENDER_ABCDEFGHIJKL_012345"), "[redacted]");
+    assert_eq!(redact_text("brt_worker_token"), "[redacted]");
+    assert_eq!(redact_text("brw_worker_token"), "[redacted]");
+    assert!(!redact_text("BRENDER_API_KEY=supersecret").contains("supersecret"));
+    for assignment in [
+        "brender_api_key = CANARY",
+        "\"brender_api_key\": \"CANARY\"",
+        "BRENDER_API_KEY=CANARY",
+    ] {
+        let redacted = redact_text(assignment);
+        assert!(!redacted.contains("CANARY"), "{assignment} -> {redacted}");
+        assert!(
+            redacted.contains("[redacted]"),
+            "{assignment} -> {redacted}"
+        );
     }
     let refusal = serde_json::from_value(
         json!({"code":"limit","message":"try \u{001b}[31mhttps://secret",

@@ -711,3 +711,55 @@ async fn missing_temporary_path_does_not_mask_a_bad_digest() -> Test {
     assert!(matches!(answer, Err(ClientError::IntegrityMismatch)));
     Ok(())
 }
+
+const BLANK_HASH: &str = "6a91bef812c88d317829322b43a3a14ae047167760d07682bc1e8c00093f605e";
+const BLANK_MD5: &str = "4eeb54846810ef81c5e4a070ab99417b";
+
+#[tokio::test]
+async fn blank_scene_asset_is_zstd_and_upload_scene_bytes_handles_dedup_and_upload() -> Test {
+    let bytes = brender_client::BLANK_CYCLES_BLEND;
+    assert_ne!(bytes.len(), 0);
+    assert!(bytes.starts_with(b"\x28\xb5\x2f\xfd"));
+    let server = Server::start().await?;
+    let api = server.api()?;
+    let dedup = async {
+        let announce = server.accept("POST /v1/scenes").await?;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&announce.body)?,
+            json!({"sha256":BLANK_HASH,"md5":BLANK_MD5,"size":bytes.len()})
+        );
+        announce
+            .answer(200, json!({"sha256":BLANK_HASH,"state":"ready"}))
+            .await
+    };
+    let (ready, wire) = tokio::join!(api.upload_scene_bytes(bytes), dedup);
+    wire?;
+    let ready = ready?;
+    assert_eq!(ready.sha256.as_ref(), BLANK_HASH);
+    assert_eq!(ready.state, SceneState::Ready);
+
+    let upload = async {
+        server
+            .accept("POST /v1/scenes")
+            .await?
+            .answer(
+                200,
+                json!({"sha256":BLANK_HASH,"state":"uploading","upload":{
+                    "url":format!("{}/put-blank",server.url),"headers":{}
+                }}),
+            )
+            .await?;
+        let put = server.accept("PUT /put-blank").await?;
+        assert_eq!(put.body, bytes);
+        put.bytes(200, "", b"").await?;
+        server
+            .accept_post(&format!("/v1/scenes/{BLANK_HASH}/confirm"), b"")
+            .await?
+            .answer(200, json!({"sha256":BLANK_HASH,"state":"ready"}))
+            .await
+    };
+    let (uploaded, wire) = tokio::join!(api.upload_scene_bytes(bytes), upload);
+    wire?;
+    assert_eq!(uploaded?.sha256.as_ref(), BLANK_HASH);
+    Ok(())
+}

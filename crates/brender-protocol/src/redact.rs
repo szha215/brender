@@ -8,9 +8,10 @@ type Pattern = LazyLock<Result<Regex, regex_lite::Error>>;
 
 static SECRET: Pattern = LazyLock::new(|| {
     Regex::new(concat!(
-        r"(?i)(?:https?://|br[tw]_|brender_[a-z0-9-]+_)\S*",
+        r#"(?i)(?:(?:brender_)?api[_-]?key|authorization|signed[_ -]?headers?|x-(?:goog|amz|signed)[\w-]*)["']?\s*[:=]\s*[^\r\n]*"#,
+        r"|(?:https?://|br[tw]_|brender_[a-z2-7]{12}_)\S*",
+        r"|(?-i:brender_[a-z0-9-]+_\S*)",
         r"|\b[a-z][a-z0-9-]{0,15}_[a-z2-7]{12}_[0-9a-f]{64}\b",
-        r#"|(?:api[_-]?key|authorization|signed[_ -]?headers?|x-(?:goog|amz|signed)[\w-]*)["']?\s*[:=]\s*[^\r\n]*"#,
     ))
 });
 static ESCAPE: Pattern = LazyLock::new(|| {

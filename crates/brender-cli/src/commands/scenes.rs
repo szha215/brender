@@ -10,6 +10,15 @@ use crate::{
     output::Report,
 };
 
+fn note_reuse(uploaded: bool, hash: &Sha256, flags: &Output) {
+    if !uploaded {
+        flags.progress(&format!(
+            "Scene already stored (reusing {:.12})",
+            hash.as_ref()
+        ));
+    }
+}
+
 pub async fn resolve(api: &BrenderApi, scene: &Path, flags: &Output) -> Result<Sha256> {
     if let Some(hash) = scene.to_str().and_then(|s| s.parse::<Sha256>().ok()) {
         match tokio::fs::symlink_metadata(scene).await {
@@ -29,12 +38,20 @@ pub async fn resolve(api: &BrenderApi, scene: &Path, flags: &Output) -> Result<S
         })
         .await?
         .sha256;
-    if !uploaded {
-        flags.progress(&format!(
-            "Scene already stored (reusing {:.12})",
-            hash.as_ref()
-        ));
-    }
+    note_reuse(uploaded, &hash, flags);
+    Ok(hash)
+}
+
+pub async fn resolve_blank(api: &BrenderApi, flags: &Output) -> Result<Sha256> {
+    let mut uploaded = false;
+    let hash = api
+        .upload_scene_bytes_with_progress(brender_client::BLANK_CYCLES_BLEND, || {
+            uploaded = true;
+            flags.progress("Uploading blank scene");
+        })
+        .await?
+        .sha256;
+    note_reuse(uploaded, &hash, flags);
     Ok(hash)
 }
 

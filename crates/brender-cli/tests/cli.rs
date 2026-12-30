@@ -194,6 +194,13 @@ async fn help_needs_no_config_and_usage_errors_are_redacted() -> Test {
     let invalid = finish(cli().args(["status", &key()]).spawn()?, 3).await?;
     assert_eq!(invalid.stdout, b"");
     assert!(std::str::from_utf8(&invalid.stderr)?.contains("invalid JobId"));
+    let missing = finish(cli().env_clear().spawn()?, 3).await?;
+    assert_eq!(missing.stdout, b"");
+    let stderr = std::str::from_utf8(&missing.stderr)?;
+    assert!(stderr.contains("BRENDER_API_URL"));
+    assert!(stderr.contains("BRENDER_API_KEY"));
+    assert!(stderr.contains("BRENDER_API_KEY_FILE"));
+    assert!(!stderr.contains("Set [redacted]"));
     Ok(())
 }
 

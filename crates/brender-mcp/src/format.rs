@@ -4,7 +4,7 @@ use brender_client::{ClientConfig, ClientError, StopOutcome, StopWarning};
 use brender_protocol::{
     client::{CommandAnswer, CommandSummary, LimitLeft, PoolsAnswer, SessionAnswer, SessionState},
     redact::{format_refusal, printable, redact_text},
-    types::{NanoUsd, OperationId, SessionId},
+    types::{NanoUsd, OperationId, SessionId, UtcTime},
     wire::{CommandKind, FailureReason},
 };
 use regex_lite::Regex;
@@ -284,6 +284,19 @@ fn append_commands(message: &mut String, commands: &[CommandSummary]) {
 }
 
 fn status_json(session: &SessionAnswer, since: Option<usize>) -> Value {
+    let now = UtcTime::now();
+    let idle_seconds = session
+        .idle_since
+        .map(|at| now.duration_since(at).as_secs().max(0));
+    let remaining_seconds = match (session.limit_at, session.idle_ends_at) {
+        (Some(limit), Some(idle)) => {
+            let left_limit = limit.duration_since(now).as_secs().max(0);
+            let left_idle = idle.duration_since(now).as_secs().max(0);
+            Some(left_limit.min(left_idle))
+        }
+        (Some(at), None) | (None, Some(at)) => Some(at.duration_since(now).as_secs().max(0)),
+        (None, None) => None,
+    };
     let nano = |n: NanoUsd| i128::from(i64::from(n));
     let cost = &session.cost;
     let total =
@@ -295,7 +308,9 @@ fn status_json(session: &SessionAnswer, since: Option<usize>) -> Value {
         "generation": session.generation,
         "limit_at": session.limit_at,
         "idle_since": session.idle_since,
+        "idle_seconds": idle_seconds,
         "ends_by_itself_at": session.idle_ends_at,
+        "remaining_seconds": remaining_seconds,
         "cost_usd": usd(total),
         "reserved_usd": usd(nano(cost.reserved_nano_usd)),
         "commands_since_save": since,

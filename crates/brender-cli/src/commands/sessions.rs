@@ -120,8 +120,14 @@ async fn start(api: &BrenderApi, config: &ClientConfig, flags: &Output, args: St
         .create
         .resolve(api, config, PlacementDefault::UseConfig, flags)
         .await?;
+    let scene_sha256 = if args.blank {
+        super::scenes::resolve_blank(api, flags).await?
+    } else {
+        let scene = args.scene.as_deref().ok_or(ClientError::InvalidRequest)?;
+        super::scenes::resolve(api, scene, flags).await?
+    };
     let mut request = SessionRequest {
-        scene_sha256: super::scenes::resolve(api, &args.scene, flags).await?,
+        scene_sha256,
         pool: None,
         provider: None,
         region: None,

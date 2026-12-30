@@ -65,8 +65,9 @@ async fn bad_sha_partial_body_and_existing_destination_do_not_publish() -> Test 
         let wrong = "a".repeat(64).parse()?;
         assert_eq!(
             storage.download(&source, &wrong, &path).await,
-            Err(Error::Scene(
-                brender_protocol::wire::FailureReason::SceneCorrupt
+            Err(Error::scene(
+                brender_protocol::wire::FailureReason::SceneCorrupt,
+                None,
             ))
         );
         assert_eq!(

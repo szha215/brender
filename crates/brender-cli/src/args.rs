@@ -443,8 +443,17 @@ pub enum Session {
 
 #[derive(Args)]
 pub struct Start {
-    #[arg(help = "Packed .blend file or stored scene SHA-256")]
-    pub scene: PathBuf,
+    #[arg(
+        required_unless_present = "blank",
+        help = "Packed .blend file or stored scene SHA-256"
+    )]
+    pub scene: Option<PathBuf>,
+    #[arg(
+        long,
+        conflicts_with = "scene",
+        help = "Start from a built-in empty Cycles scene"
+    )]
+    pub blank: bool,
     #[command(flatten)]
     pub create: Create,
     #[arg(long, help = "Limit total session time in minutes")]

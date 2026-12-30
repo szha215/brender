@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::{BufRead, BufReader, BufWriter, Read, Seek, Write},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
@@ -73,17 +73,14 @@ pub async fn picture(
         }
         let mut copy = NamedTempFile::new()?;
         snapshot(source, length, &mut copy)?;
-        if format == ImageFormat::Png {
-            copy = png::repack(copy, size)?;
-        } else {
-            let header = header(&mut copy)?;
-            let dimensions = match format {
-                ImageFormat::Jpeg if ends_jpeg(&mut copy)? => jpeg(&header),
-                ImageFormat::Exr => exr(&header),
-                _ => None,
-            };
-            if dimensions != Some(size) {
-                return Err(Error::Picture);
+        match format {
+            ImageFormat::Png => copy = png::repack(copy, size)?,
+            ImageFormat::Jpeg => copy = strip_jpeg(copy, size)?,
+            ImageFormat::Exr => {
+                let header = header(&mut copy)?;
+                if exr(&header) != Some(size) {
+                    return Err(Error::Picture);
+                }
             }
         }
         describe(copy)
@@ -160,43 +157,228 @@ fn describe(mut file: NamedTempFile) -> Result<Artifact> {
     })
 }
 
-fn ends_jpeg(file: &mut NamedTempFile) -> Result<bool> {
-    if file.as_file().metadata()?.len() < 2 {
-        return Err(Error::Picture);
-    }
-    file.seek(SeekFrom::End(-2))?;
-    let mut end = [0; 2];
-    file.read_exact(&mut end)?;
-    Ok(end == [255, 217])
+fn read_byte(reader: &mut impl Read) -> Result<u8> {
+    let mut buf = [0; 1];
+    reader.read_exact(&mut buf).map_err(|_| Error::Picture)?;
+    let [byte] = buf;
+    Ok(byte)
 }
 
-fn jpeg(data: &[u8]) -> Option<[u32; 2]> {
-    let mut rest = data.strip_prefix(&[255, 216])?;
-    let mut size = None;
-    while let [255, marker, tail @ ..] = rest {
-        if *marker == 255 {
-            rest = rest.get(1..)?;
+fn read_u16_be(reader: &mut impl Read) -> Result<[u8; 2]> {
+    let mut buf = [0; 2];
+    reader.read_exact(&mut buf).map_err(|_| Error::Picture)?;
+    Ok(buf)
+}
+
+fn read_marker_after_ff(reader: &mut impl Read) -> Result<u8> {
+    let mut marker = read_byte(reader)?;
+    while marker == 0xff {
+        marker = read_byte(reader)?;
+    }
+    Ok(marker)
+}
+
+fn is_sof(marker: u8) -> bool {
+    matches!(
+        marker,
+        0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf
+    )
+}
+
+fn is_dropped_jpeg_marker(marker: u8) -> bool {
+    matches!(marker, 0xfe | 0xe1 | 0xe3..=0xef)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FrameInfo {
+    size: [u32; 2],
+    components: u8,
+}
+
+struct JpegState {
+    expected: [u32; 2],
+    sof: Option<FrameInfo>,
+    scans: usize,
+    saw_scan_data: bool,
+}
+
+fn sof_info(length: usize, payload: &[u8]) -> Option<FrameInfo> {
+    if length < 8 {
+        return None;
+    }
+    let components = *payload.get(5)?;
+    if components < 1 || length != 8 + 3 * usize::from(components) {
+        return None;
+    }
+    let [h1, h2, w1, w2] = *payload.get(1..)?.first_chunk()?;
+    let width = u32::from(u16::from_be_bytes([w1, w2]));
+    let height = u32::from(u16::from_be_bytes([h1, h2]));
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(FrameInfo {
+        size: [width, height],
+        components,
+    })
+}
+
+fn sos_components(length: usize, payload: &[u8]) -> Option<u8> {
+    if length < 6 {
+        return None;
+    }
+    let components = *payload.first()?;
+    (components >= 1 && length == 6 + 2 * usize::from(components)).then_some(components)
+}
+
+fn write_segment(writer: &mut impl Write, marker: u8, len: [u8; 2], payload: &[u8]) -> Result<()> {
+    let [hi, lo] = len;
+    writer.write_all(&[0xff, marker, hi, lo])?;
+    writer.write_all(payload)?;
+    Ok(())
+}
+
+fn strip_jpeg(mut source: NamedTempFile, expected: [u32; 2]) -> Result<NamedTempFile> {
+    source.rewind()?;
+    let output = NamedTempFile::new()?;
+    let mut reader = BufReader::new(source.as_file());
+    let mut writer = BufWriter::new(output.as_file());
+    if read_u16_be(&mut reader)? != [0xff, 0xd8] {
+        return Err(Error::Picture);
+    }
+    writer.write_all(&[0xff, 0xd8])?;
+    copy_jpeg_segments(&mut reader, &mut writer, expected)?;
+    writer.flush()?;
+    drop(writer);
+    drop(reader);
+    Ok(output)
+}
+
+fn stream_jpeg_scan(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<(u8, bool)> {
+    let mut saw_data = false;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Err(Error::Picture);
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == 0xff) {
+            if pos > 0 {
+                let chunk = buf.get(..pos).ok_or(Error::Picture)?;
+                writer.write_all(chunk)?;
+                reader.consume(pos);
+                saw_data = true;
+            }
+            reader.consume(1);
+            let next = read_byte(reader)?;
+            if next == 0x00 {
+                writer.write_all(&[0xff, 0x00])?;
+                saw_data = true;
+                continue;
+            }
+            let marker = if next == 0xff {
+                read_marker_after_ff(reader)?
+            } else {
+                next
+            };
+            if matches!(marker, 0xd0..=0xd7) {
+                writer.write_all(&[0xff, marker])?;
+                continue;
+            }
+            if marker == 0x00 {
+                return Err(Error::Picture);
+            }
+            return Ok((marker, saw_data));
+        }
+        let len = buf.len();
+        writer.write_all(buf)?;
+        reader.consume(len);
+        saw_data = true;
+    }
+}
+
+fn copy_jpeg_segments(
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+    expected: [u32; 2],
+) -> Result<()> {
+    let mut state = JpegState {
+        expected,
+        sof: None,
+        scans: 0,
+        saw_scan_data: false,
+    };
+    let mut pending = None;
+    loop {
+        let marker = if let Some(next) = pending.take() {
+            next
+        } else {
+            if read_byte(reader)? != 0xff {
+                return Err(Error::Picture);
+            }
+            read_marker_after_ff(reader)?
+        };
+        if matches!(marker, 0x01 | 0xd0..=0xd7) {
+            writer.write_all(&[0xff, marker])?;
             continue;
         }
-        let length = usize::from(u16::from_be_bytes(tail.first_chunk().copied()?));
-        if length < 2 || *marker == 217 {
-            return None;
-        }
-        let segment = tail.get(..length)?;
-        match marker {
-            0xda if length >= 6 => return size,
-            0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => {
-                let [h1, h2, w1, w2] = *segment.get(3..)?.first_chunk()?;
-                size = Some([
-                    u16::from_be_bytes([w1, w2]).into(),
-                    u16::from_be_bytes([h1, h2]).into(),
-                ]);
+        if marker == 0xd9 {
+            if state.scans == 0
+                || !state.saw_scan_data
+                || state.sof.map(|frame| frame.size) != Some(state.expected)
+            {
+                return Err(Error::Picture);
             }
-            _ => (),
+            writer.write_all(&[0xff, 0xd9])?;
+            let mut extra = [0; 1];
+            if reader.read(&mut extra)? != 0 {
+                return Err(Error::Picture);
+            }
+            return Ok(());
         }
-        rest = tail.get(length..)?;
+        if matches!(marker, 0x00 | 0xd8) {
+            return Err(Error::Picture);
+        }
+        pending = handle_jpeg_segment(reader, writer, marker, &mut state)?;
     }
-    None
+}
+
+fn handle_jpeg_segment(
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+    marker: u8,
+    state: &mut JpegState,
+) -> Result<Option<u8>> {
+    let len_bytes = read_u16_be(reader)?;
+    let length = usize::from(u16::from_be_bytes(len_bytes));
+    if length < 2 {
+        return Err(Error::Picture);
+    }
+    let mut payload = vec![0; length - 2];
+    reader
+        .read_exact(&mut payload)
+        .map_err(|_| Error::Picture)?;
+    if marker == 0xda {
+        let frame = state.sof.ok_or(Error::Picture)?;
+        let components = sos_components(length, &payload).ok_or(Error::Picture)?;
+        if frame.size != state.expected || components > frame.components {
+            return Err(Error::Picture);
+        }
+        write_segment(writer, marker, len_bytes, &payload)?;
+        let (next_marker, scan_data) = stream_jpeg_scan(reader, writer)?;
+        state.saw_scan_data |= scan_data;
+        state.scans += 1;
+        return Ok(Some(next_marker));
+    }
+    if is_sof(marker) {
+        let parsed = sof_info(length, &payload).ok_or(Error::Picture)?;
+        if state.sof.is_some_and(|existing| existing != parsed) {
+            return Err(Error::Picture);
+        }
+        state.sof = Some(parsed);
+    }
+    if !is_dropped_jpeg_marker(marker) {
+        write_segment(writer, marker, len_bytes, &payload)?;
+    }
+    Ok(None)
 }
 
 fn field<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
@@ -232,7 +414,6 @@ fn exr(data: &[u8]) -> Option<[u32; 2]> {
 
 pub(crate) async fn inline(data: Vec<u8>) -> Result<Artifact> {
     tokio::task::spawn_blocking(move || {
-        use std::io::Write;
         let mut file = NamedTempFile::new()?;
         file.write_all(&data)?;
         describe(file)

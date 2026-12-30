@@ -5,7 +5,7 @@ use std::{
 };
 
 use brender_protocol::{
-    RUNNER_JSONL_VERSION,
+    MAX_ERROR_CHARS, RUNNER_JSONL_VERSION,
     runner::{Device, Format, RunnerRequest, RunnerResult, UsedSettings},
     types::{Dimension, FrameNumber, Milliseconds},
     wire::{FailureReason, ImageFormat, JobFailureIn, PhasesIn, RenderSettings, WorkerReportIn},
@@ -186,10 +186,10 @@ impl Worker {
             Err(Error::Stopped) => End::Stopped,
             Err(Error::JobEnded) => End::JobEnded,
             Err(Error::Limit) => End::TimeLimit,
-            Err(e @ Error::Scene(reason)) => {
+            Err(e @ Error::Scene { reason, .. }) => {
                 report.failure = Some(JobFailureIn {
                     reason,
-                    message: e.to_string(),
+                    message: e.to_string().chars().take(MAX_ERROR_CHARS).collect(),
                     frame: timing.frame.map(|(frame, _)| frame),
                     output_tail: std::mem::take(&mut timing.output_tail),
                     needed_nano_usd: None,
@@ -197,7 +197,7 @@ impl Worker {
                 End::SceneFailed
             }
             Err(e) => {
-                report.message = e.to_string();
+                report.message = e.to_string().chars().take(MAX_ERROR_CHARS).collect();
                 End::Crashed
             }
         };
@@ -324,12 +324,12 @@ impl Worker {
                 .map(|_| Some(open.used)),
             Ok(RunnerResult::Empty {}) if settings.is_none() => Ok(None),
             Err(Error::Runner | Error::Timeout) if !was_open => {
-                Err(Error::Scene(FailureReason::SceneUnreadable))
+                Err(Error::scene(FailureReason::SceneUnreadable, None))
             }
             Err(error) => Err(error),
             _ => Err(Error::Runner),
         };
-        if matches!(opened, Err(Error::Scene(_))) {
+        if matches!(opened, Err(Error::Scene { .. })) {
             self.failure_tail(&runner)?;
         }
         Ok((runner, opened?))
@@ -338,7 +338,10 @@ impl Worker {
     pub fn check(&self, used: &UsedSettings, render: &RenderSettings) -> Result<[u32; 2]> {
         verify_used_device(used, self.device)?;
         if used.engine != "CYCLES" {
-            return Err(Error::Scene(FailureReason::WrongEngine));
+            return Err(Error::scene(
+                FailureReason::WrongEngine,
+                Some("set bpy.context.scene.render.engine = 'CYCLES'".into()),
+            ));
         }
         let actual = used.resolution.map(i64::from);
         if used.blender_version.as_ref() != self.runner.version
@@ -352,7 +355,7 @@ impl Worker {
                 .as_ref()
                 .is_some_and(|name| name.as_ref() != used.camera)
         {
-            return Err(Error::Scene(FailureReason::SettingsInvalid));
+            return Err(Error::scene(FailureReason::SettingsInvalid, None));
         }
         let [w, h] = actual;
         Ok([

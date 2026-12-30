@@ -276,3 +276,293 @@ async fn bare_carriage_return_separates_cycles_progress_from_user_text() -> Test
     assert!(text.contains("Sample 1/50\n  | user text\n  | Fra:1 Mem:42M | Sample 2/50"));
     rpc.close().await
 }
+
+fn single_run(picture: &Value) -> Value {
+    json!({"command_id":"draw","sequence":1,"generation":1,"kind":"run","state":"done",
+        "preview":{"frames":[1]},"output":"","pictures":[picture],"submitted_at":TIME,"cursor":"a"})
+}
+
+#[tokio::test]
+async fn execute_download_to_rejects_invalid_arguments_before_submission() -> Test {
+    let mut rpc = Rpc::open().await?;
+    let dir = tempfile::tempdir()?;
+    for (args, expected) in [
+        (
+            json!({"session_id":SESSION,"overwrite":true}),
+            "overwrite requires download_to",
+        ),
+        (
+            json!({"session_id":SESSION,"picture":false,"download_to":dir.path().join("no.jpg")}),
+            "download_to requires a picture",
+        ),
+        (
+            json!({"session_id":SESSION,"download_to":"relative.jpg"}),
+            "absolute",
+        ),
+        (
+            json!({"session_id":SESSION,"download_to":dir.path().join("frame.exr")}),
+            ".exr",
+        ),
+        (
+            json!({"session_id":SESSION,"download_to":dir.path().join("frame.webp")}),
+            ".webp",
+        ),
+        (
+            json!({"session_id":SESSION,"download_to":dir.path().join("frame.avif")}),
+            ".avif",
+        ),
+        (
+            json!({"session_id":SESSION,"download_to":dir.path().join("frame.jxl")}),
+            ".jxl",
+        ),
+    ] {
+        rpc.call("execute_blender_code", args).await?;
+        assert!(rpc.failure().await?.contains(expected));
+    }
+    let existing = dir.path().join("taken.jpg");
+    fs::write(&existing, b"keep")?;
+    rpc.call(
+        "execute_blender_code",
+        json!({"session_id":SESSION,"command_id":"draw","code":"pass","download_to":existing}),
+    )
+    .await?;
+    assert!(rpc.failure().await?.contains("overwrite=true"));
+    assert_eq!(fs::read(&existing)?, b"keep");
+    rpc.close().await
+}
+
+#[tokio::test]
+async fn execute_download_to_saves_inline_and_signed_previews_and_enforces_overwrite() -> Test {
+    let mut rpc = Rpc::open().await?;
+    let dir = tempfile::tempdir()?;
+    let inline_path = dir.path().join("shot.jpg");
+    rpc.call(
+        "execute_blender_code",
+        json!({"session_id":SESSION,"command_id":"draw","code":"pass","download_to":inline_path}),
+    )
+    .await?;
+    rpc.accept(&route())
+        .await?
+        .json(single_run(&jpeg(&rpc)))
+        .await?;
+    let (text, images) = rpc.success().await?;
+    assert_eq!(fs::read(&inline_path)?, JPEG);
+    assert_image(images.first(), "image/jpeg", JPEG)?;
+    assert!(
+        text.contains(&format!(
+            "below, the picture of frame 1 (jpeg, 7 bytes, saved to {})",
+            inline_path.display()
+        )),
+        "{text}"
+    );
+    rpc.call(
+        "execute_blender_code",
+        json!({"session_id":SESSION,"code":"pass","download_to":inline_path}),
+    )
+    .await?;
+    assert!(rpc.failure().await?.contains("overwrite=true"));
+    assert_eq!(fs::read(&inline_path)?, JPEG);
+
+    let signed_path = dir.path().join("signed.png");
+    fs::write(&signed_path, b"old")?;
+    rpc.call(
+        "execute_blender_code",
+        json!({"session_id":SESSION,"command_id":"draw","code":"pass","download_to":signed_path,"overwrite":true}),
+    )
+    .await?;
+    rpc.accept(&route())
+        .await?
+        .json(single_run(&fallback(&rpc)))
+        .await?;
+    rpc.accept("GET /image?signed-secret")
+        .await?
+        .bytes(200, PNG)
+        .await?;
+    let (text, images) = rpc.success().await?;
+    assert_eq!(fs::read(&signed_path)?, PNG);
+    assert_image(images.first(), "image/png", PNG)?;
+    assert!(
+        text.contains(&format!(
+            "below, the picture of frame 1 (png, 12 bytes, saved to {})",
+            signed_path.display()
+        )),
+        "{text}"
+    );
+    rpc.close().await
+}
+
+#[tokio::test]
+async fn execute_download_to_saves_multiframe_directory_and_rejects_mismatches_and_links() -> Test {
+    let mut rpc = Rpc::open().await?;
+    let dir = tempfile::tempdir()?;
+    let out_dir = dir.path().join("frames_out");
+    rpc.call(
+        "execute_blender_code",
+        json!({"session_id":SESSION,"command_id":"draw","code":"pass","frames":[1,2],"download_to":out_dir}),
+    )
+    .await?;
+    let mut multi = run(&[jpeg(&rpc), fallback(&rpc)], "");
+    *multi.pointer_mut("/preview/frames").ok_or("frames")? = json!([1, 2]);
+    rpc.accept(&route()).await?.json(multi).await?;
+    rpc.accept("GET /image?signed-secret")
+        .await?
+        .bytes(200, PNG)
+        .await?;
+    let (text, images) = rpc.success().await?;
+    assert_eq!(images.len(), 2);
+    assert_eq!(fs::read(out_dir.join("frame_0001.jpg"))?, JPEG);
+    assert_eq!(fs::read(out_dir.join("frame_0002.png"))?, PNG);
+    assert!(text.contains(&format!("saved 2 pictures to {}", out_dir.display())));
+
+    let mismatch = dir.path().join("wrong.png");
+    rpc.call(
+        "execute_blender_code",
+        json!({"session_id":SESSION,"command_id":"draw","code":"pass","download_to":mismatch}),
+    )
+    .await?;
+    rpc.accept(&route())
+        .await?
+        .json(single_run(&jpeg(&rpc)))
+        .await?;
+    let (text, images) = rpc.result(super::Outcome::Error).await?;
+    assert_image(images.first(), "image/jpeg", JPEG)?;
+    assert!(
+        text.contains("does not match rendered jpeg image"),
+        "{text}"
+    );
+    assert!(!mismatch.exists());
+
+    #[cfg(unix)]
+    {
+        let target = dir.path().join("real.jpg");
+        let link = dir.path().join("link.jpg");
+        fs::write(&target, b"keep")?;
+        std::os::unix::fs::symlink(&target, &link)?;
+        rpc.call(
+            "execute_blender_code",
+            json!({"session_id":SESSION,"code":"pass","download_to":link,"overwrite":true}),
+        )
+        .await?;
+        assert!(rpc.failure().await?.contains("symlink"));
+        assert_eq!(fs::read(&target)?, b"keep");
+    }
+    rpc.close().await
+}
+
+#[tokio::test]
+async fn execute_download_to_fails_on_cardinality_mismatch_and_unfetched_pictures() -> Test {
+    let mut rpc = Rpc::open().await?;
+    let dir = tempfile::tempdir()?;
+    let single = dir.path().join("single.jpg");
+    fs::write(&single, b"keep")?;
+    rpc.call(
+        "execute_blender_code",
+        json!({"session_id":SESSION,"command_id":"draw","code":"pass","download_to":single,"overwrite":true}),
+    )
+    .await?;
+    let two_for_one = json!({"command_id":"draw","sequence":1,"generation":1,"kind":"run","state":"done",
+        "preview":{"frames":[1]},"output":"","pictures":[jpeg(&rpc), fallback(&rpc)],"submitted_at":TIME,"cursor":"a"});
+    rpc.accept(&route()).await?.json(two_for_one).await?;
+    rpc.accept("GET /image?signed-secret")
+        .await?
+        .bytes(200, PNG)
+        .await?;
+    let (text, images) = rpc.result(super::Outcome::Error).await?;
+    assert_eq!(images.len(), 2);
+    assert!(text.contains("expected 1 picture(s), got 2"), "{text}");
+    assert_eq!(fs::read(&single)?, b"keep");
+
+    let missing_file = dir.path().join("missing.jpg");
+    rpc.call(
+        "execute_blender_code",
+        json!({"session_id":SESSION,"command_id":"draw","code":"pass","download_to":missing_file}),
+    )
+    .await?;
+    rpc.accept(&route())
+        .await?
+        .json(single_run(&fallback(&rpc)))
+        .await?;
+    rpc.accept("GET /image?signed-secret")
+        .await?
+        .bytes(200, b"wrong-digest")
+        .await?;
+    let (text, images) = rpc.result(super::Outcome::Error).await?;
+    assert_eq!(images.len(), 0);
+    assert!(text.contains("pictures not fetched:"), "{text}");
+    assert!(!missing_file.exists());
+    rpc.close().await
+}
+
+#[tokio::test]
+async fn execute_download_to_skips_all_writes_when_response_frames_mismatch() -> Test {
+    let mut rpc = Rpc::open().await?;
+    let dir = tempfile::tempdir()?;
+    let out_dir = dir.path().join("frames_out");
+    fs::create_dir(&out_dir)?;
+    let existing = out_dir.join("frame_0099.jpg");
+    fs::write(&existing, b"keep-99")?;
+
+    for (resp_frames, count) in [([98_i64, 99].as_slice(), 2_usize), (&[1, 2, 99], 3)] {
+        rpc.call(
+            "execute_blender_code",
+            json!({"session_id":SESSION,"command_id":"draw","code":"pass","frames":[1,2],"download_to":out_dir,"overwrite":true}),
+        )
+        .await?;
+        let pictures: Vec<Value> = (0..count).map(|_| jpeg(&rpc)).collect();
+        let mut answer = run(&pictures, "");
+        *answer.pointer_mut("/preview/frames").ok_or("frames")? = json!(resp_frames);
+        rpc.accept(&route()).await?.json(answer).await?;
+        let (text, images) = rpc.result(super::Outcome::Error).await?;
+        assert_eq!(images.len(), count);
+        assert!(text.contains("pictures not saved:"), "{text}");
+        assert_eq!(fs::read(&existing)?, b"keep-99");
+        assert!(!out_dir.join("frame_0001.jpg").exists());
+        assert!(!out_dir.join("frame_0098.jpg").exists());
+    }
+    rpc.close().await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn execute_download_to_allows_symlink_parent_and_refuses_dir_child_symlink() -> Test {
+    use std::os::unix::fs::symlink;
+    let mut rpc = Rpc::open().await?;
+    let dir = tempfile::tempdir()?;
+    let real_parent = dir.path().join("real_parent");
+    fs::create_dir(&real_parent)?;
+    let link_parent = dir.path().join("link_parent");
+    symlink(&real_parent, &link_parent)?;
+    let dest = link_parent.join("shot.jpg");
+    rpc.call(
+        "execute_blender_code",
+        json!({"session_id":SESSION,"command_id":"draw","code":"pass","download_to":dest}),
+    )
+    .await?;
+    rpc.accept(&route())
+        .await?
+        .json(single_run(&jpeg(&rpc)))
+        .await?;
+    let (_, images) = rpc.success().await?;
+    assert_image(images.first(), "image/jpeg", JPEG)?;
+    assert_eq!(fs::read(real_parent.join("shot.jpg"))?, JPEG);
+
+    let out_dir = dir.path().join("out");
+    fs::create_dir(&out_dir)?;
+    let victim = dir.path().join("victim.jpg");
+    fs::write(&victim, b"keep")?;
+    symlink(&victim, out_dir.join("frame_0001.jpg"))?;
+    rpc.call(
+        "execute_blender_code",
+        json!({"session_id":SESSION,"command_id":"draw","code":"pass","download_to":out_dir,"overwrite":true}),
+    )
+    .await?;
+    rpc.accept(&route())
+        .await?
+        .json(single_run(&jpeg(&rpc)))
+        .await?;
+    let (text, images) = rpc.result(super::Outcome::Error).await?;
+    assert_image(images.first(), "image/jpeg", JPEG)?;
+    assert!(text.contains("regular file"), "{text}");
+    assert_eq!(fs::read(&victim)?, b"keep");
+    rpc.close().await
+}

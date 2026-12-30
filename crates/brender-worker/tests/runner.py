@@ -71,6 +71,9 @@ for line in channel.makefile("rb"):
     if mode in ("quit_crash", "markers") and op == "quit":
         os._exit(2)
     if op in ("open", "open_live"):
+        if mode == "wrong_engine_open":
+            send(dict(id=ident, ok=False, error=dict(code="wrong_engine", message="界" * 1500)))
+            continue
         if mode in ("cpu", "flag"):
             os.write(2, b"device check brw_hidden\n")
         scene = Path(req["scene"]).read_bytes()
@@ -91,6 +94,15 @@ for line in channel.makefile("rb"):
             os._exit(2)
         result = dict(output=scene.decode() if req["code"] == "read" else "printed")
     elif op in ("render_frame", "render_preview"):
+        if mode == "refuse_render":
+            send(dict(id=ident, ok=False, error=dict(code="render_failed", message="could not write https://secret.example/x")))
+            continue
+        if mode == "refuse_auth":
+            send(dict(id=ident, ok=False, error=dict(code="authorization", message="Bearer topsecret")))
+            continue
+        if mode == "wrong_engine":
+            send(dict(id=ident, ok=False, error=dict(code="wrong_engine", message="scene uses BLENDER_EEVEE_NEXT " + "界" * 1500)))
+            continue
         if mode == "lease":
             time.sleep(30)
         frame = req["frame"]

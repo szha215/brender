@@ -12,7 +12,7 @@ use std::{
 
 use brender_capture::DRAIN_TIMEOUT as DRAIN;
 use brender_protocol::{
-    EXPECTED_BLENDER_VERSION,
+    EXPECTED_BLENDER_VERSION, MAX_COMMAND_ERROR_CHARS, MAX_ERROR_CHARS,
     redact::redact_text,
     runner::{
         Device, MAX_RUNNER_LINE_BYTES, RunnerFailure, RunnerReply, RunnerRequest, RunnerResult,
@@ -262,7 +262,7 @@ impl BlenderProcess {
             .required_device
             .is_some_and(|required| required != device)
         {
-            return Err(Error::Scene(FailureReason::GpuInactive));
+            return Err(Error::scene(FailureReason::GpuInactive, None));
         }
         let cleanup = Cleanup(config.on_cleanup.clone());
         if cfg!(target_os = "macos") {
@@ -375,8 +375,10 @@ impl BlenderProcess {
             .await
             .map_err(|_| Error::Runner)?;
         parse_reply_line(&self.line().await?, request, self.device).map_err(|e| match e {
-            RunnerFailure::CommandFailed => Error::Command,
-            RunnerFailure::GpuInactive => Error::Scene(FailureReason::GpuInactive),
+            RunnerFailure::CommandFailed => {
+                Error::Command("preview did not use the required GPU device".into())
+            }
+            RunnerFailure::GpuInactive => Error::scene(FailureReason::GpuInactive, None),
             RunnerFailure::BlenderCrashed => Error::Runner,
         })
     }
@@ -414,15 +416,15 @@ impl BlenderProcess {
                 })
             }
             Ok(Ok(RunnerReply::Refused { error, .. })) => {
-                let reason = refusal(error.code.as_ref());
-                if matches!(reason, Error::Scene(_))
+                let reason = refusal(error.code.as_ref(), &error.message);
+                if matches!(reason, Error::Scene { .. })
                     && let Ok(mut tail) = self.output.tail.lock()
                 {
                     tail.push(format!("\n{}\n", redact_text(&error.message)).as_bytes());
                 }
                 Err(reason)
             }
-            Ok(Err(Error::Command)) => Err(Error::Command),
+            Ok(Err(error @ Error::Command(_))) => Err(error),
             failure => {
                 self.stop().await?;
                 Err(match failure {
@@ -479,19 +481,53 @@ pub fn verify_used_device(used: &UsedSettings, device: Device) -> Result<()> {
     if validate_used_device(used, device) {
         Ok(())
     } else {
-        Err(Error::Scene(FailureReason::GpuInactive))
+        Err(Error::scene(FailureReason::GpuInactive, None))
     }
 }
 
-fn refusal(code: &str) -> Error {
-    Error::Scene(match code {
-        "scene_unreadable" => FailureReason::SceneUnreadable,
-        "wrong_engine" => FailureReason::WrongEngine,
-        "scene_unsupported" => FailureReason::SceneUnsupported,
-        "camera_missing" | "setting_refused" => FailureReason::SettingsInvalid,
-        "files_missing" => FailureReason::FilesMissing,
-        "script_blocked" => FailureReason::ScriptsBlocked,
-        "gpu_unavailable" | "cpu_not_allowed" => FailureReason::GpuInactive,
-        _ => return Error::Command,
-    })
+const CYCLES_HINT: &str = "set bpy.context.scene.render.engine = 'CYCLES'";
+
+fn refusal(raw_code: &str, raw_message: &str) -> Error {
+    let scene = match raw_code {
+        "scene_unreadable" => Some(FailureReason::SceneUnreadable),
+        "wrong_engine" => Some(FailureReason::WrongEngine),
+        "scene_unsupported" => Some(FailureReason::SceneUnsupported),
+        "camera_missing" | "setting_refused" => Some(FailureReason::SettingsInvalid),
+        "files_missing" => Some(FailureReason::FilesMissing),
+        "script_blocked" => Some(FailureReason::ScriptsBlocked),
+        "gpu_unavailable" | "cpu_not_allowed" => Some(FailureReason::GpuInactive),
+        _ => None,
+    };
+    if let Some(reason) = scene {
+        let message = redact_text(raw_message);
+        return Error::scene(reason, scene_detail(reason, message.trim()));
+    }
+    let code = raw_code.trim();
+    let message = raw_message.trim();
+    let composed = match (code.is_empty(), message.is_empty()) {
+        (true, true) => return Error::Command("Blender refused command".into()),
+        (false, true) => redact_text(code),
+        (true, false) => redact_text(message),
+        (false, false) => redact_text(&format!("{code}: {message}")),
+    };
+    let trimmed = composed.trim();
+    let text = if trimmed.is_empty() {
+        "Blender refused command".into()
+    } else {
+        trimmed.chars().take(MAX_COMMAND_ERROR_CHARS).collect()
+    };
+    Error::Command(text)
+}
+
+fn scene_detail(reason: FailureReason, message: &str) -> Option<String> {
+    if reason == FailureReason::WrongEngine {
+        if message.is_empty() {
+            return Some(CYCLES_HINT.into());
+        }
+        let prefix: String = message.chars().take(MAX_ERROR_CHARS / 2).collect();
+        if !prefix.contains("CYCLES") {
+            return Some(format!("{CYCLES_HINT}; {message}"));
+        }
+    }
+    (!message.is_empty()).then(|| message.to_owned())
 }

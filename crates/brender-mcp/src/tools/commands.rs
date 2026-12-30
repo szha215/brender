@@ -1,4 +1,9 @@
-use std::{fmt::Write, io, path::PathBuf};
+use std::{
+    collections::HashSet,
+    fmt::Write,
+    io,
+    path::{Path, PathBuf},
+};
 
 use brender_client::{Overwrite, PictureDelivery, WaitOutcome, command_ended};
 use brender_protocol::{
@@ -38,6 +43,9 @@ pub(super) struct Run {
     #[schemars(range(min = 0, max = MAX_SAMPLES))]
     samples: Option<i64>,
     camera: Option<Camera>,
+    download_to: Option<PathBuf>,
+    #[serde(default)]
+    overwrite: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -56,8 +64,13 @@ struct Destination {
     overwrite: Overwrite,
 }
 
+enum Target {
+    Save(Destination),
+    Pictures(pictures::Target),
+}
+
 enum Purpose {
-    Submit(Option<Destination>),
+    Submit(Option<Target>),
     Inspect,
 }
 
@@ -93,7 +106,117 @@ impl Save {
     }
 }
 
+fn ends_with_separator(path: &Path) -> bool {
+    path.as_os_str()
+        .as_encoded_bytes()
+        .last()
+        .is_some_and(|&b| b == b'/' || char::from(b) == std::path::MAIN_SEPARATOR)
+}
+
+async fn validate_dir_destination(
+    dir: PathBuf,
+    overwrite: Overwrite,
+    expected_frames: Vec<FrameNumber>,
+) -> Result<pictures::Target, String> {
+    match tokio::fs::symlink_metadata(&dir).await {
+        Ok(meta) if meta.file_type().is_symlink() => Err("Destination cannot be a symlink".into()),
+        Ok(meta) if !meta.is_dir() => Err("Multi-frame download_to must be a directory".into()),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err("Cannot inspect destination".into()),
+        _ => Ok(pictures::Target::directory(dir, overwrite, expected_frames)),
+    }
+}
+
+async fn validate_file_destination(
+    path: PathBuf,
+    overwrite: Overwrite,
+    expected_frames: Vec<FrameNumber>,
+) -> Result<pictures::Target, String> {
+    if let Some(ext) = path.extension() {
+        match ext.to_str() {
+            Some(text) if pictures::is_allowed_file_extension(text) => {}
+            Some(text) => return Err(format!("download_to extension .{text} is not supported")),
+            None => return Err("download_to extension is not supported".into()),
+        }
+    }
+    match tokio::fs::symlink_metadata(&path).await {
+        Ok(meta) if !meta.is_file() => return Err("Destination must be a regular file".into()),
+        Ok(_) if overwrite == Overwrite::Refuse => {
+            return Err("Destination exists. Choose another or pass overwrite=true".into());
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let parent = path
+                .parent()
+                .ok_or("Destination parent directory does not exist")?;
+            match tokio::fs::metadata(parent).await {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => return Err("Destination parent must be an existing directory".into()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    return Err("Destination parent directory does not exist".into());
+                }
+                Err(_) => return Err("Cannot inspect destination parent".into()),
+            }
+        }
+        Err(_) => return Err("Cannot inspect destination".into()),
+        Ok(_) => {}
+    }
+    Ok(pictures::Target::file(path, overwrite, expected_frames))
+}
+
 impl Run {
+    async fn destination(
+        &mut self,
+        preview: Option<&PreviewSettingsIn>,
+    ) -> Result<Option<pictures::Target>, String> {
+        let Some(path) = self.download_to.take() else {
+            if self.overwrite {
+                return Err("overwrite requires download_to".into());
+            }
+            return Ok(None);
+        };
+        let Some(preview) = preview else {
+            return Err("download_to requires a picture".into());
+        };
+        if !path.is_absolute() {
+            return Err("download_to requires an absolute path".into());
+        }
+        let overwrite = if self.overwrite {
+            Overwrite::Replace
+        } else {
+            Overwrite::Refuse
+        };
+        let ends_sep = ends_with_separator(&path);
+        let normalized: PathBuf = path.components().collect();
+        let mut seen = HashSet::new();
+        let expected_frames: Vec<FrameNumber> = preview
+            .frames
+            .iter()
+            .copied()
+            .filter(|frame| seen.insert(*frame))
+            .collect();
+        if expected_frames.len() > 1 {
+            return validate_dir_destination(normalized, overwrite, expected_frames)
+                .await
+                .map(Some);
+        }
+        match tokio::fs::symlink_metadata(&normalized).await {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                Err("Destination cannot be a symlink".into())
+            }
+            Ok(meta) if meta.is_dir() => Ok(Some(pictures::Target::directory(
+                normalized,
+                overwrite,
+                expected_frames,
+            ))),
+            Ok(_) if ends_sep => Err("Destination must be a directory".into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && ends_sep => Ok(Some(
+                pictures::Target::directory(normalized, overwrite, expected_frames),
+            )),
+            Ok(_) | Err(_) => validate_file_destination(normalized, overwrite, expected_frames)
+                .await
+                .map(Some),
+        }
+    }
+
     fn preview(&mut self) -> Result<Option<PreviewSettingsIn>, &'static str> {
         if self.picture == Some(false) {
             if self.frame.is_some()
@@ -142,19 +265,24 @@ fn command_id(id: Option<OperationId>) -> Result<OperationId, &'static str> {
 
 impl Server {
     pub(super) async fn run(&self, mut args: Run, ctx: &Context) -> Answer {
+        let preview = args.preview()?;
+        let target = args
+            .destination(preview.as_ref())
+            .await?
+            .map(Target::Pictures);
         let request = CommandRequest {
-            preview: args.preview()?,
+            preview,
             command_id: command_id(args.command_id)?,
             generation: args.generation.unwrap_or(INITIAL_GENERATION.try_into()?),
             code: args.code,
             kind: CommandKind::Run,
             timeout_seconds: None,
         };
-        self.submit(&args.session_id, request, None, ctx).await
+        self.submit(&args.session_id, request, target, ctx).await
     }
 
     pub(super) async fn save(&self, mut args: Save, ctx: &Context) -> Answer {
-        let target = args.destination().await?;
+        let target = args.destination().await?.map(Target::Save);
         let request = CommandRequest {
             command_id: command_id(args.command_id)?,
             generation: args.generation.unwrap_or(INITIAL_GENERATION.try_into()?),
@@ -170,7 +298,7 @@ impl Server {
         &self,
         id: &SessionId,
         request: CommandRequest,
-        target: Option<Destination>,
+        target: Option<Target>,
         ctx: &Context,
     ) -> Answer {
         request.validate()?;
@@ -245,7 +373,7 @@ impl Server {
                 let cid = &latest.command_id;
                 let again = format::lookup(id, cid);
                 let mut message = format!("command {cid} still pending or running. Check {again}");
-                if let Purpose::Submit(Some(_)) = purpose {
+                if matches!(purpose, Purpose::Submit(Some(Target::Save(_)))) {
                     message.push_str(&resume_save(&latest));
                 }
                 return Ok(format::text(message));
@@ -255,22 +383,29 @@ impl Server {
         let mut message = format::command(id, &command);
         let mut failed =
             matches!(purpose, Purpose::Submit(_)) && command.state != CommandState::Done;
-        if let Purpose::Submit(Some(target)) = purpose {
-            match self.download_save(&target, &command).await {
-                Ok(()) => {
-                    let _ = write!(message, "\ndownloaded to {}", target.path.display());
+        let picture_target = match &purpose {
+            Purpose::Submit(Some(Target::Save(target))) => {
+                match self.download_save(target, &command).await {
+                    Ok(()) => {
+                        let _ = write!(message, "\ndownloaded to {}", target.path.display());
+                    }
+                    Err(error) => {
+                        failed = true;
+                        let _ = write!(
+                            message,
+                            "\nNot downloaded: {error}.{}",
+                            resume_save(&command)
+                        );
+                    }
                 }
-                Err(error) => {
-                    failed = true;
-                    let _ = write!(
-                        message,
-                        "\nNot downloaded: {error}.{}",
-                        resume_save(&command)
-                    );
-                }
+                None
             }
-        }
-        let images = pictures::collect(&self.api, &command, id, until, &mut message).await;
+            Purpose::Submit(Some(Target::Pictures(target))) => Some(target),
+            Purpose::Submit(None) | Purpose::Inspect => None,
+        };
+        let (images, save_failed) =
+            pictures::collect(&self.api, &command, id, until, picture_target, &mut message).await;
+        failed |= save_failed;
         let mut result = format::text(message);
         result.content.extend(images);
         result.is_error = Some(failed);

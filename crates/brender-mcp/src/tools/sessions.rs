@@ -81,6 +81,14 @@ impl Server {
     }
 
     async fn scene_hash(&self, value: &str) -> Result<Sha256, String> {
+        if value == "blank" {
+            return Ok(self
+                .transfers
+                .upload_scene_bytes(brender_client::BLANK_CYCLES_BLEND)
+                .await
+                .map_err(format::error)?
+                .sha256);
+        }
         if let Ok(hash) = value.parse() {
             return Ok(hash);
         }

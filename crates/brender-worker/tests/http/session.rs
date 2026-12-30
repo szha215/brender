@@ -144,14 +144,15 @@ async fn draw(server: &Server, frames: &[u32]) -> Test {
     server.next(1, json!({"command":command})).await
 }
 
-async fn failed_preview(server: &Server) -> Test {
+async fn failed_preview(server: &Server) -> Test<String> {
     let request = server.post("session/commands/finish").await?;
     let result: brender_protocol::worker::FinishCommandRequest =
         serde_json::from_slice(&request.body)?;
     assert!(!result.succeeded && !result.result.error.is_empty());
     assert_eq!(result.result.pictures.len(), 0);
     request.reply(json!({})).await?;
-    stop_dirty(server).await
+    stop_dirty(server).await?;
+    Ok(result.result.error)
 }
 
 #[tokio::test]
@@ -160,11 +161,50 @@ async fn preview_cpu_and_test_flag_never_publish_on_gpu_worker() -> Test {
         exercise(mode, End::Stopped, async |server| {
             start(server).await?;
             draw(server, &[1]).await?;
-            failed_preview(server).await
+            let error = failed_preview(server).await?;
+            assert_eq!(error, "preview did not use the required GPU device");
+            Ok(())
         })
         .await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn runner_refusals_surface_redacted_details_and_cycles_hint() -> Test {
+    exercise("refuse_render", End::Stopped, async |server| {
+        start(server).await?;
+        draw(server, &[1]).await?;
+        let error = failed_preview(server).await?;
+        assert_eq!(error, "render_failed: could not write [redacted]");
+        assert!(!error.contains("secret.example"));
+        assert_ne!(error, "Blender refused command");
+        Ok(())
+    })
+    .await?;
+    exercise("refuse_auth", End::Stopped, async |server| {
+        start(server).await?;
+        draw(server, &[1]).await?;
+        let error = failed_preview(server).await?;
+        assert!(!error.contains("topsecret"), "{error}");
+        assert!(error.contains("[redacted]"), "{error}");
+        Ok(())
+    })
+    .await?;
+    exercise("wrong_engine", End::Stopped, async |server| {
+        start(server).await?;
+        draw(server, &[1]).await?;
+        let error = failed_preview(server).await?;
+        assert!(
+            error.starts_with(
+                "scene failed (WrongEngine): set bpy.context.scene.render.engine = 'CYCLES';"
+            ),
+            "{error}"
+        );
+        assert!(error.contains("scene uses BLENDER_EEVEE_NEXT"), "{error}");
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]
@@ -182,7 +222,9 @@ async fn failed_overflow_upload_fails_only_command_and_late_quit_crash_keeps_sto
             .await?
             .bytes(413, b"{}")
             .await?;
-        failed_preview(server).await
+        let error = failed_preview(server).await?;
+        assert_eq!(error, "The preview could not be stored");
+        Ok(())
     })
     .await
 }

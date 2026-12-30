@@ -818,3 +818,23 @@ async fn previews_follow_parent_links_but_refuse_linked_destinations() -> Test {
     assert!(root.join("1-signed.jpg").is_symlink());
     Ok(())
 }
+
+#[tokio::test]
+async fn start_blank_uploads_built_in_cycles_scene() -> Test {
+    const BLANK_HASH: &str = "6a91bef812c88d317829322b43a3a14ae047167760d07682bc1e8c00093f605e";
+    let server = Server::new().await?;
+    let child = server.start(&["session", "start", "--blank", "--compact"])?;
+    let announce = server.accept("POST /v1/scenes").await?;
+    assert_eq!(announce.json()?.get("sha256"), Some(&json!(BLANK_HASH)));
+    announce
+        .answer(200, json!({"sha256":BLANK_HASH,"state":"ready"}))
+        .await?;
+    let post = server.accept("POST /v1/sessions").await?;
+    assert_eq!(post.json()?.get("scene_sha256"), Some(&json!(BLANK_HASH)));
+    post.answer(201, session("ready")).await?;
+    assert_eq!(
+        result(child, 0).await?.get("session_id"),
+        Some(&json!(SESSION))
+    );
+    Ok(())
+}

@@ -309,6 +309,33 @@ async fn false_gpu_claims_fail_before_render() -> Test {
     Ok(())
 }
 
+#[tokio::test]
+async fn batch_long_unicode_wrong_engine_preserves_cycles_hint() -> Test {
+    exercise("wrong_engine_open", End::SceneFailed, async |server| {
+        server.start_batch(SCENE).await?;
+        let end = server.post("end").await?;
+        let body = end.json()?;
+        assert_eq!(body.get("reason"), Some(&json!("scene_failed")));
+        assert_eq!(
+            body.pointer("/report/failure/reason"),
+            Some(&json!("wrong_engine"))
+        );
+        let message = body
+            .pointer("/report/failure/message")
+            .and_then(Value::as_str)
+            .ok_or("message")?;
+        assert!(
+            message.starts_with(
+                "scene failed (WrongEngine): set bpy.context.scene.render.engine = 'CYCLES';"
+            ),
+            "{message}"
+        );
+        assert!(message.chars().count() <= brender_protocol::MAX_ERROR_CHARS);
+        end.reply(json!({})).await
+    })
+    .await
+}
+
 #[path = "http/session.rs"]
 mod session;
 #[path = "http/transport.rs"]

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{io::Write, path::Path};
 
 use brender_protocol::{
     client::{SceneAnswer, SceneState, SceneUploadRequest},
@@ -12,9 +12,11 @@ use reqwest::{
     header::{CONTENT_LENGTH, HeaderName, HeaderValue},
 };
 use sha2::Sha256;
+use tempfile::NamedTempFile;
 use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncSeekExt},
+    task::spawn_blocking,
     time::Instant,
 };
 use tokio_util::io::ReaderStream;
@@ -79,6 +81,32 @@ impl BrenderApi {
 
     pub async fn upload_scene(&self, path: &Path) -> Result<SceneAnswer> {
         self.upload_scene_with_progress(path, || {}).await
+    }
+
+    pub async fn upload_scene_bytes(&self, bytes: &[u8]) -> Result<SceneAnswer> {
+        self.upload_scene_bytes_with_progress(bytes, || {}).await
+    }
+
+    pub async fn upload_scene_bytes_with_progress(
+        &self,
+        bytes: &[u8],
+        started: impl FnOnce(),
+    ) -> Result<SceneAnswer> {
+        let data = bytes.to_vec();
+        let temp = spawn_blocking(move || -> std::io::Result<NamedTempFile> {
+            let mut file = NamedTempFile::new()?;
+            file.write_all(&data)?;
+            file.flush()?;
+            Ok(file)
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        let result = self.upload_scene_with_progress(temp.path(), started).await;
+        let cleanup = spawn_blocking(move || temp.close()).await;
+        if result.is_ok() {
+            cleanup.map_err(std::io::Error::other)??;
+        }
+        result
     }
 
     pub async fn upload_scene_with_progress(

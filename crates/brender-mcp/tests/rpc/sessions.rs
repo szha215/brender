@@ -293,6 +293,8 @@ async fn status_reports_the_last_save_and_stop_flags_unsaved_changes() -> Test {
             assert_eq!(data.get("commands_since_save"), Some(&json!(1)));
             assert_eq!(data.get("cost_usd"), Some(&json!(0.125)));
             assert_eq!(data.get("last_save"), Some(&json!(HASH)));
+            assert_eq!(data.get("idle_seconds"), Some(&Value::Null));
+            assert_eq!(data.get("remaining_seconds"), Some(&Value::Null));
         } else {
             assert!(text.contains("LOST:"));
             assert!(
@@ -557,4 +559,129 @@ async fn eof_during_creation_stops_only_the_auto_keyed_session() -> Test {
         }
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn start_session_accepts_built_in_blank_scene() -> Test {
+    const BLANK_HASH: &str = "6a91bef812c88d317829322b43a3a14ae047167760d07682bc1e8c00093f605e";
+    let mut rpc = Rpc::open().await?;
+    rpc.call("start_session", json!({"scene":"blank"})).await?;
+    let announce = rpc.accept("POST /v1/scenes").await?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&announce.body)?.get("sha256"),
+        Some(&json!(BLANK_HASH))
+    );
+    announce
+        .json(json!({"sha256":BLANK_HASH,"state":"ready"}))
+        .await?;
+    let start = rpc.accept("POST /v1/sessions").await?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&start.body)?.get("scene_sha256"),
+        Some(&json!(BLANK_HASH))
+    );
+    start.json(session("ready")).await?;
+    assert!(rpc.success().await?.0.contains(SESSION));
+    rpc.close().await
+}
+
+#[tokio::test]
+async fn session_status_computes_idle_and_remaining_seconds() -> Test {
+    let mut rpc = Rpc::open().await?;
+    let now = brender_protocol::types::UtcTime::now();
+    let idle_since = now - Duration::from_secs(90);
+    let idle_ends_at = now + Duration::from_secs(120);
+    let limit_at = now + Duration::from_secs(600);
+    let mut answer = session("ready");
+    let obj = answer.as_object_mut().ok_or("session")?;
+    obj.insert("idle_since".into(), json!(idle_since));
+    obj.insert("idle_ends_at".into(), json!(idle_ends_at));
+    obj.insert("limit_at".into(), json!(limit_at));
+
+    rpc.call("session_status", json!({"session_id":SESSION}))
+        .await?;
+    rpc.accept(&format!("GET /v1/sessions/{SESSION}?wait_seconds=25"))
+        .await?
+        .json(answer)
+        .await?;
+    rpc.accept(&format!(
+        "GET /v1/sessions/{SESSION}/commands?after_sequence=0&limit=20"
+    ))
+    .await?
+    .json(json!({"commands":[]}))
+    .await?;
+    let (text, _) = rpc.success().await?;
+    let data: Value = serde_json::from_str(text.lines().last().ok_or("no status")?)?;
+    let idle_s = data
+        .get("idle_seconds")
+        .and_then(Value::as_i64)
+        .ok_or("missing idle_seconds")?;
+    let rem_s = data
+        .get("remaining_seconds")
+        .and_then(Value::as_i64)
+        .ok_or("missing remaining_seconds")?;
+    assert!((85..=105).contains(&idle_s), "idle_seconds={idle_s}");
+    assert!((105..=125).contains(&rem_s), "remaining_seconds={rem_s}");
+    rpc.close().await
+}
+
+#[tokio::test]
+async fn session_status_clamps_expired_and_future_timers_and_handles_single_deadlines() -> Test {
+    let mut rpc = Rpc::open().await?;
+    let now = brender_protocol::types::UtcTime::now();
+    let cases = [
+        (
+            Some(now + Duration::from_secs(60)),
+            Some(now - Duration::from_secs(30)),
+            Some(now - Duration::from_secs(10)),
+            Some(0_i64),
+            Some(0_i64),
+        ),
+        (None, None, Some(now + Duration::from_secs(200)), None, None),
+        (None, Some(now + Duration::from_secs(150)), None, None, None),
+    ];
+    for (idx, (idle_since, idle_ends_at, limit_at, expected_idle, expected_rem)) in
+        cases.into_iter().enumerate()
+    {
+        let mut answer = session("ready");
+        let obj = answer.as_object_mut().ok_or("session")?;
+        if let Some(t) = idle_since {
+            obj.insert("idle_since".into(), json!(t));
+        }
+        if let Some(t) = idle_ends_at {
+            obj.insert("idle_ends_at".into(), json!(t));
+        }
+        if let Some(t) = limit_at {
+            obj.insert("limit_at".into(), json!(t));
+        }
+        rpc.call("session_status", json!({"session_id":SESSION}))
+            .await?;
+        rpc.accept(&format!("GET /v1/sessions/{SESSION}?wait_seconds=25"))
+            .await?
+            .json(answer)
+            .await?;
+        rpc.accept(&format!(
+            "GET /v1/sessions/{SESSION}/commands?after_sequence=0&limit=20"
+        ))
+        .await?
+        .json(json!({"commands":[]}))
+        .await?;
+        let (text, _) = rpc.success().await?;
+        let data: Value = serde_json::from_str(text.lines().last().ok_or("no status")?)?;
+        if idx == 0 {
+            assert_eq!(data.get("idle_seconds"), Some(&json!(expected_idle)));
+            assert_eq!(data.get("remaining_seconds"), Some(&json!(expected_rem)));
+        } else {
+            assert_eq!(data.get("idle_seconds"), Some(&Value::Null));
+            let rem = data
+                .get("remaining_seconds")
+                .and_then(Value::as_i64)
+                .ok_or("missing remaining_seconds")?;
+            let target = if idx == 1 { 200 } else { 150 };
+            assert!(
+                ((target - 15)..=(target + 5)).contains(&rem),
+                "case {idx} remaining_seconds={rem}"
+            );
+        }
+    }
+    rpc.close().await
 }

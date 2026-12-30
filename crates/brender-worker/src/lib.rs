@@ -71,12 +71,32 @@ pub enum Error {
         output: brender_protocol::types::SecretString,
         traceback: brender_protocol::types::SecretString,
     },
-    #[error("Blender refused command")]
-    Command,
-    #[error("scene failed ({0:?})")]
-    Scene(FailureReason),
+    #[error("{0}")]
+    Command(String),
+    #[error("{}", format_scene(*reason, detail.as_deref()))]
+    Scene {
+        reason: FailureReason,
+        detail: Option<String>,
+    },
     #[error("worker time limit reached")]
     Limit,
+}
+
+impl Error {
+    #[must_use]
+    pub fn scene(reason: FailureReason, detail: Option<String>) -> Self {
+        let detail = detail
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty());
+        Self::Scene { reason, detail }
+    }
+}
+
+fn format_scene(reason: FailureReason, detail: Option<&str>) -> String {
+    match detail.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(text) => format!("scene failed ({reason:?}): {text}"),
+        None => format!("scene failed ({reason:?})"),
+    }
 }
 
 impl From<std::io::Error> for Error {

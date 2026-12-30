@@ -23,9 +23,10 @@ async fn metal_worker_refuses_cpu_assignment_before_launch() -> Test {
     let result = BlenderProcess::start_in(&config, Device::Cpu, dir.path()).await;
     assert!(matches!(
         result,
-        Err(Error::Scene(
-            brender_protocol::wire::FailureReason::GpuInactive
-        ))
+        Err(Error::Scene {
+            reason: brender_protocol::wire::FailureReason::GpuInactive,
+            ..
+        })
     ));
     Ok(())
 }

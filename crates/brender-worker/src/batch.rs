@@ -5,6 +5,7 @@ use std::{
 };
 
 use brender_protocol::{
+    MAX_ERROR_CHARS,
     runner::{FrameResult, RunnerRequest, RunnerResult, UsedSettings},
     types::{FrameNumber, Milliseconds, OperationId},
     wire::{FailureReason, FramePartsIn, RenderSettings},
@@ -128,7 +129,7 @@ impl Batch<'_> {
                 || first.color_mode != used.color_mode
                 || first.color_depth != used.color_depth
         }) {
-            return Err(Error::Scene(FailureReason::SettingsInvalid));
+            return Err(Error::scene(FailureReason::SettingsInvalid, None));
         }
         Ok(())
     }
@@ -159,7 +160,7 @@ impl Batch<'_> {
                 Err(
                     e @ (Error::Timeout
                     | Error::Runner
-                    | Error::Command
+                    | Error::Command(_)
                     | Error::Picture
                     | Error::Storage
                     | Error::Link
@@ -173,7 +174,7 @@ impl Batch<'_> {
                         order.push_back(frame);
                     }
                 }
-                Err(error @ Error::Scene(_)) => {
+                Err(error @ Error::Scene { .. }) => {
                     if let Some(runner) = self.runner.as_ref() {
                         worker.failure_tail(runner)?;
                     }
@@ -232,7 +233,7 @@ impl Attempt<'_> {
             epoch: self.lease.epoch,
             frame: self.frame,
             attempt_id: self.id.clone(),
-            error: error.to_string(),
+            error: error.to_string().chars().take(MAX_ERROR_CHARS).collect(),
         };
         match self
             .renewed(worker, async || worker.api.frame_failure(&message).await)

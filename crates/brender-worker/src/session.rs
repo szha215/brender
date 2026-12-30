@@ -205,13 +205,16 @@ impl Session<'_> {
             Err(
                 e @ (Error::Runner
                 | Error::Timeout
-                | Error::Scene(brender_protocol::wire::FailureReason::GpuInactive)),
+                | Error::Scene {
+                    reason: brender_protocol::wire::FailureReason::GpuInactive,
+                    ..
+                }),
             ) => {
                 return self.recover(Some(command_id), result, e).await;
             }
             Err(
-                e @ (Error::Command
-                | Error::Scene(_)
+                e @ (Error::Command(_)
+                | Error::Scene { .. }
                 | Error::Picture
                 | Error::Link
                 | Error::Storage
@@ -219,7 +222,13 @@ impl Session<'_> {
                 | Error::Refused(413)
                 | Error::Mismatch
                 | Error::RetrySave),
-            ) => result.error = e.to_string(),
+            ) => {
+                result.error = e
+                    .to_string()
+                    .chars()
+                    .take(MAX_COMMAND_ERROR_CHARS)
+                    .collect();
+            }
             Err(e) => return Err(e),
         }
         let message = FinishCommandRequest {
@@ -468,7 +477,11 @@ impl Session<'_> {
         error: Error,
     ) -> Result<()> {
         self.runner.stop().await?;
-        result.error = error.to_string();
+        result.error = error
+            .to_string()
+            .chars()
+            .take(MAX_COMMAND_ERROR_CHARS)
+            .collect();
         if command_id.is_some() {
             result.output = bounded(&self.runner.last_output().join("\n"));
         }

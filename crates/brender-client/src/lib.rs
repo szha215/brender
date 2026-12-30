@@ -26,6 +26,8 @@ pub use files::Overwrite;
 pub use fleet::FleetEventStream;
 pub use target::{PlacementDefault, ResolvedTarget, SkipReason, SkippedEntry};
 
+pub const BLANK_CYCLES_BLEND: &[u8] = include_bytes!("../assets/blank_cycles.blend");
+
 pub const DEFAULT_DOWNLOAD_CONCURRENCY: usize = 4;
 pub const DEADLINE: Duration = Duration::from_secs(120);
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
