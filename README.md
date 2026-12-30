@@ -7,6 +7,7 @@
 [![CI](https://github.com/szha215/brender/actions/workflows/ci.yml/badge.svg)](https://github.com/szha215/brender/actions/workflows/ci.yml)
 [![Server & CLI: AGPL-3.0-or-later](https://img.shields.io/badge/Server%20%26%20CLI-AGPL--3.0--or--later-blue.svg)](LICENSES/AGPL-3.0-or-later.txt)
 [![Client & MCP: MIT](https://img.shields.io/badge/Client%20%26%20MCP-MIT-blue.svg)](LICENSES/MIT.txt)
+[![Runner: GPL-3.0-or-later](https://img.shields.io/badge/Runner-GPL--3.0--or--later-blue.svg)](LICENSES/GPL-3.0-or-later.txt)
 [![REUSE 3.3](https://img.shields.io/badge/REUSE-3.3%20compliant-brightgreen.svg)](REUSE.toml)
 [![Rust 1.101+](https://img.shields.io/badge/Rust-1.101%2B-orange.svg)](rust-toolchain.toml)
 [![Unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-success.svg)](Cargo.toml)
@@ -92,14 +93,17 @@ HTTPS reverse proxy.
 
 ### Run a Metal host
 
-On Apple Silicon macOS, configure the service URL and a per-host key. Install
-Blender 5.3.1 and supply the external GPL-3.0-or-later `runtime/blender/`
-Blender runner — a separate process-isolated component — via `--runner` (see the
-[runner boundary decision](docs/adr/0003-gpl-runner-process-boundary.md)). Run
-the first command in one terminal and use the others in a second terminal.
+On Apple Silicon macOS, configure the service URL and a per-host key and
+install Blender 5.3.1. `brender host run` discovers the bundled
+process-isolated GPL-3.0-or-later [Blender runner](runtime/blender/)
+automatically at `./runtime/blender` when run from the repository root or an
+extracted release archive, or accepts `--runner <PATH>` to point elsewhere
+(see the
+[runner boundary decision](docs/adr/0003-gpl-runner-process-boundary.md)).
+Run the first command in one terminal and use the others in a second terminal.
 
 ```sh
-brender host run --pool mac-1 --runner ./runtime/blender/brender_runner
+brender host run --pool mac-1
 brender host pause --pool mac-1
 brender host resume --pool mac-1
 ```
@@ -365,7 +369,7 @@ Clippy, workspace tests, licensing and dependency policy. Run
 | --- | --- | --- |
 | Core, server, cloud, workers, host, unified `brender` binary, and deployment templates | `crates/brender-core/`, `crates/brender-cloud/`, `crates/brender-server-local/`, `crates/brender-worker/`, `crates/brender-capture/`, `crates/brender-host/`, `crates/brender-cli/`, `deploy/` | [AGPL-3.0-or-later](LICENSES/AGPL-3.0-or-later.txt) ([LICENSE](LICENSE)) |
 | Client, protocol, MCP libraries, `xtask`, contracts, scripts, and documentation | `crates/brender-protocol/`, `crates/brender-client/`, `crates/brender-mcp/`, `xtask/`, `contracts/v4/`, `docs/`, `scripts/` | [MIT](LICENSES/MIT.txt) |
-| Process-isolated Blender runner (only code allowed to import `bpy`) | `runtime/blender/` | `GPL-3.0-or-later` |
+| Process-isolated Blender runner (only code allowed to import `bpy`) | [runtime/blender/](runtime/blender/) | [GPL-3.0-or-later](LICENSES/GPL-3.0-or-later.txt) ([runtime/blender/LICENSE](runtime/blender/LICENSE)) |
 
 See [REUSE.toml](REUSE.toml) for per-path SPDX annotations and the
 [runner boundary decision](docs/adr/0003-gpl-runner-process-boundary.md) for

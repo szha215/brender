@@ -37,10 +37,16 @@ rendering, interactive sessions, local Metal hosting, and AI-agent MCP tooling.
   before reaping orphans.
 - **Worker supervisor & bounded capture (`brender-worker`, `brender-capture`)**
   — speaks Worker HTTP v4 with scoped worker tokens and single-use signed URLs,
-  communicates with the external GPL-3.0-or-later Blender runner strictly over
-  Runner JSONL v1 (`AF_UNIX`), enforces fail-closed GPU verification without
-  silent CPU fallback, bounds untrusted output capture, and reaps process
-  groups on failure or timeout.
+  communicates with the bundled process-isolated GPL-3.0-or-later Blender runner
+  strictly over Runner JSONL v1 (`AF_UNIX`), enforces fail-closed GPU
+  verification without silent CPU fallback, bounds untrusted output capture,
+  and reaps process groups on failure or timeout.
+- **Bundled GPL-3.0-or-later Blender runner (`runtime/blender/`)** — includes
+  the 11 manifest-verified Python runner files under a clean per-path REUSE 3.3
+  3-way licensing split (`AGPL-3.0-or-later` for server, core, cloud, worker,
+  capture, host, CLI, and `deploy/**`; `MIT` for protocol, client, MCP,
+  `xtask`, contracts, scripts, and documentation; `GPL-3.0-or-later` for
+  `runtime/blender/**`), discovered automatically by `brender host run`.
 - **Live fleet telemetry** — read-only fleet snapshots (`GET /v1/fleet`) and
   Server-Sent Events (`GET /v1/fleet/events`) with cursor resumption and live
   terminal/NDJSON streaming in `brender ps --watch`.
@@ -53,10 +59,15 @@ rendering, interactive sessions, local Metal hosting, and AI-agent MCP tooling.
 - **Built-in blank starter scene** — start interactive sessions with
   `brender session start --blank` or MCP `start_session(scene="blank")` without
   requiring a local `.blend` file.
+- **Release packaging workflow (`.github/workflows/release.yml`)** —
+  tag-triggered (`v*`) cross-platform release workflow building Apple Silicon
+  macOS (`aarch64-apple-darwin`) and Linux (`x86_64-unknown-linux-gnu`)
+  archives containing `brender`, `runtime/blender/`, and license files,
+  published alongside `SHA256SUMS.txt`.
 - **Security, hygiene & licensing** — Rust Edition 2024 with
   `#![forbid(unsafe_code)]`, strict wire validation and secret redaction,
   verified [protocol test vectors](contracts/v4/README.md), REUSE 3.3 3-way
-  split licensing (`AGPL-3.0-or-later` server/core/worker/host/CLI, `MIT`
+  split licensing (`AGPL-3.0-or-later` server/core/cloud/worker/CLI, `MIT`
   protocol/client/MCP/docs, and `GPL-3.0-or-later` runner), `cargo-deny`
   policy checks, and a process-isolated
   [GPL-3.0-or-later runner boundary](docs/adr/0003-gpl-runner-process-boundary.md).

@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::fmt::Debug;
+use std::path::Path;
 
 use brender_protocol::{self as protocol, client::*, host::*, runner::*, wire::*, worker::*};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -631,5 +632,69 @@ fn runner_requires_line_feeds_and_the_callers_blender_version() -> TestResult {
         parse_reply_line(&serde_json::to_vec(&answer)?, &request, Device::Metal),
         Err(RunnerFailure::BlenderCrashed)
     );
+    Ok(())
+}
+
+fn sha256_hex(bytes: &[u8]) -> Result<String, std::fmt::Error> {
+    use sha2::Digest;
+    use std::fmt::Write;
+
+    let digest = sha2::Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        write!(hex, "{byte:02x}")?;
+    }
+    Ok(hex)
+}
+
+fn collect_python_files(root: &Path, dir: &Path, found: &mut BTreeSet<String>) -> TestResult {
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if metadata.is_dir() {
+            collect_python_files(root, &path, found)?;
+        } else if path.extension().is_some_and(|ext| ext == "py") {
+            assert!(
+                metadata.is_file(),
+                "runner python file must be regular: {}",
+                path.display()
+            );
+            let relative = path.strip_prefix(root)?;
+            found.insert(relative.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn manifest_runner_files_match_bundled_sha256_digests() -> TestResult {
+    let manifest: Value =
+        serde_json::from_str(include_str!("../../../contracts/v4/manifest.json"))?;
+    let entries = manifest
+        .get("runner_files")
+        .and_then(Value::as_object)
+        .ok_or("missing runner_files in manifest")?;
+    assert!(!entries.is_empty());
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut manifest_paths = BTreeSet::new();
+    for (relative, expected) in entries {
+        assert!(
+            relative.starts_with("runtime/blender/"),
+            "unexpected runner path {relative}"
+        );
+        let expected_hex = expected.as_str().ok_or("runner digest must be string")?;
+        let full_path = root.join(relative);
+        let metadata = std::fs::symlink_metadata(&full_path)
+            .map_err(|err| format!("missing runner file {relative}: {err}"))?;
+        assert!(metadata.is_file(), "runner file {relative} must be regular");
+        let actual_hex = sha256_hex(&std::fs::read(&full_path)?)?;
+        assert_eq!(actual_hex, expected_hex, "digest mismatch for {relative}");
+        manifest_paths.insert(relative.clone());
+    }
+
+    let mut disk_paths = BTreeSet::new();
+    collect_python_files(&root, &root.join("runtime/blender"), &mut disk_paths)?;
+    assert_eq!(disk_paths, manifest_paths);
     Ok(())
 }
