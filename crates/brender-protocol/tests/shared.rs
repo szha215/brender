@@ -142,7 +142,7 @@ fn schemas_expose_wire_values_and_validation_bounds() {
     );
     assert_eq!(
         schema_for!(ImageFormat).get("enum"),
-        Some(&json!(["png", "jpeg", "exr"]))
+        Some(&json!(["png", "jpeg", "webp", "exr"]))
     );
     assert_eq!(
         schema_for!(SessionId).get("pattern"),
@@ -155,4 +155,126 @@ fn schemas_expose_wire_values_and_validation_bounds() {
         schema_for!(FrameNumber).get("maximum"),
         Some(&json!(1_048_574))
     );
+}
+
+#[test]
+fn image_format_supports_webp_and_batch_jpeg_and_rejects_preview_exr() -> Test {
+    use brender_protocol::{
+        client::{CommandRequest, JobRequest},
+        wire::ImageFormat,
+    };
+    let hash = "a".repeat(64);
+    for (wire_in, expected, wire_out) in [
+        ("webp", ImageFormat::Webp, "webp"),
+        ("jpeg", ImageFormat::Jpeg, "jpeg"),
+        ("jpg", ImageFormat::Jpeg, "jpeg"),
+        ("png", ImageFormat::Png, "png"),
+        ("exr", ImageFormat::Exr, "exr"),
+    ] {
+        let job: JobRequest = serde_json::from_value(json!({
+            "scene_sha256": hash,
+            "frames": [1],
+            "render": {"format": wire_in}
+        }))?;
+        assert_eq!(job.render.format, Some(expected));
+        assert_eq!(
+            serde_json::to_value(&job)?.pointer("/render/format"),
+            Some(&json!(wire_out))
+        );
+    }
+    for (wire_in, expected) in [
+        ("webp", ImageFormat::Webp),
+        ("jpeg", ImageFormat::Jpeg),
+        ("jpg", ImageFormat::Jpeg),
+        ("png", ImageFormat::Png),
+    ] {
+        let cmd: CommandRequest = serde_json::from_value(json!({
+            "command_id": "cmd-1",
+            "generation": 1,
+            "kind": "run",
+            "preview": {"frames": [1], "render": {"format": wire_in}}
+        }))?;
+        assert_eq!(
+            cmd.preview.as_ref().and_then(|p| p.render.format),
+            Some(expected)
+        );
+    }
+    let exr_preview = serde_json::from_value::<CommandRequest>(json!({
+        "command_id": "cmd-1",
+        "generation": 1,
+        "kind": "run",
+        "preview": {"frames": [1], "render": {"format": "exr"}}
+    }));
+    let Err(err) = exr_preview else {
+        return Err("accepted exr preview".into());
+    };
+    assert!(
+        err.to_string()
+            .contains("exr is not supported for previews"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn scene_chunk_requests_enforce_bounds_and_answers_ignore_future_fields() -> Test {
+    use brender_protocol::client::{
+        SceneChunkCommitRequest, SceneChunkPlanAnswer, SceneChunkPlanRequest, SceneState,
+    };
+    let (h1, h2) = ("1".repeat(64), "2".repeat(64));
+    let valid: SceneChunkPlanRequest = serde_json::from_value(json!({
+        "sha256": h1, "size": 100_000,
+        "chunks": [{"sha256": h1, "size": 60_000}, {"sha256": h2, "size": 40_000}]
+    }))?;
+    assert_eq!(valid.chunks.len(), 2);
+    let answer: SceneChunkPlanAnswer = serde_json::from_value(json!({
+        "status": "uploading", "sha256": h1, "missing": [h2], "future_field": true
+    }))?;
+    assert_eq!(
+        (answer.status, answer.missing.len()),
+        (SceneState::Uploading, 1)
+    );
+    let too_many: Vec<_> = (0..32_769)
+        .map(|_| json!({"sha256": h1, "size": 1}))
+        .collect();
+    for (body, expected) in [
+        (
+            json!({"sha256": h1, "size": 100, "chunks": []}),
+            "1 to 32768",
+        ),
+        (
+            json!({"sha256": h1, "size": 1_048_577, "chunks": [{"sha256": h1, "size": 1_048_577}]}),
+            "chunk exceeds maximum byte size",
+        ),
+        (
+            json!({"sha256": h1, "size": 500, "chunks": [{"sha256": h1, "size": 400}]}),
+            "chunk sizes must sum to scene size",
+        ),
+        (
+            json!({"sha256": h1, "size": 4_294_967_297_i64, "chunks": [{"sha256": h1, "size": 100}]}),
+            "scene exceeds maximum byte size",
+        ),
+        (
+            json!({"sha256": h1, "size": 32_769, "chunks": too_many}),
+            "1 to 32768",
+        ),
+        (
+            json!({"sha256": h1, "size": 300, "chunks": [
+                {"sha256": h1, "size": 100}, {"sha256": h1, "size": 200}
+            ]}),
+            "conflicting sizes",
+        ),
+    ] {
+        let Err(err) = serde_json::from_value::<SceneChunkPlanRequest>(body) else {
+            return Err(format!("accepted invalid plan expecting {expected}").into());
+        };
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+    let Err(err) = serde_json::from_value::<SceneChunkCommitRequest>(
+        json!({"sha256": h1, "size": 100, "chunks": []}),
+    ) else {
+        return Err("accepted empty commit".into());
+    };
+    assert!(err.to_string().contains("1 to 32768"), "{err}");
+    Ok(())
 }

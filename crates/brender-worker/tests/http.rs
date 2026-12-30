@@ -487,3 +487,46 @@ async fn terminal_auth_and_exhausted_api_budget_skip_goodbye() -> Test {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn batch_worker_renders_webp_and_jpeg_frames_end_to_end() -> Test {
+    for wire_fmt in ["webp", "jpeg"] {
+        exercise("ok", End::NoWork, async |server| {
+            let mut work = assignment(&server.url, false);
+            *work
+                .pointer_mut("/work/render/format")
+                .ok_or("format field")? = json!(wire_fmt);
+            server.assign(work).await?;
+            server
+                .post("claim")
+                .await?
+                .reply(json!({"chunk":{"chunk_index":0,"epoch":1,"frames":[1]}}))
+                .await?;
+            server.scene(SCENE).await?;
+            server.post("heartbeat").await?.reply(json!({})).await?;
+            let upload = server.post("frames/upload").await?;
+            let meta = upload.json()?;
+            upload.reply(server.signed()).await?;
+            let bytes = server.put(&meta).await?;
+            if wire_fmt == "webp" {
+                assert_eq!(bytes.get(..4), Some(b"RIFF".as_slice()));
+                assert_eq!(bytes.get(8..12), Some(b"WEBP".as_slice()));
+                let img = webp_turbo::read(&bytes, webp_turbo::DecodeLimits::default())?;
+                assert_eq!((img.width(), img.height()), (16, 16));
+            } else {
+                assert_eq!(bytes.get(..2), Some(&[0xff, 0xd8][..]));
+                assert_eq!(bytes.get(bytes.len() - 2..), Some(&[0xff, 0xd9][..]));
+                assert!(!bytes.windows(12).any(|w| w == b"Blender:File"));
+            }
+            server.post("frames/commit").await?.reply(json!({})).await?;
+            server
+                .post("claim")
+                .await?
+                .reply(json!({"end":"no_work"}))
+                .await?;
+            server.end(End::NoWork).await
+        })
+        .await?;
+    }
+    Ok(())
+}

@@ -69,8 +69,8 @@ fn inventory() -> Vec<Tool> {
             "execute_blender_code",
             concat!(
                 "Run bpy and/or Cycles preview (picture=false skips). ",
-                "Defaults: frame 1, 960x540, 8 samples (0=scene), <=20 frames. ",
-                "Absolute download_to saves file/dir (overwrite=true replaces). ",
+                "Defaults: frame 1, 960x540, 8 samples (0=scene), <=20 frames, format png/jpg/webp. ",
+                "Abs download_to saves file/dir (overwrite=true). ",
                 "Failed code stays; vars don't persist."
             ),
         ),

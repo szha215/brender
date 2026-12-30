@@ -24,3 +24,8 @@ dbg_macro = "deny"
 cognitive_complexity = "deny"
 too_many_lines = "deny"
 indexing_slicing = "deny"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+codegen-units = 1

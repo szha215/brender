@@ -40,6 +40,9 @@ pub fn build_router(services: Services) -> Router {
         .merge(host_and_worker_routes())
         .route("/blobs/{*key}", put(blobs::upload).get(blobs::download))
         .fallback(fallback)
+        .layer(axum::middleware::from_fn(
+            crate::compression::zstd_json_middleware,
+        ))
         .with_state(services)
 }
 
@@ -50,6 +53,15 @@ fn client_routes() -> Router<Services> {
         .route("/v1/fleet", get(health::read_fleet))
         .route("/v1/fleet/events", get(health::fleet_events))
         .route("/v1/scenes", post(scenes::announce_scene))
+        .route("/v1/scenes/chunks/plan", post(scenes::plan_scene_chunks))
+        .route(
+            "/v1/scenes/chunks/commit",
+            post(scenes::commit_scene_chunks),
+        )
+        .route(
+            "/v1/scenes/chunks/{chunk_sha256}",
+            put(scenes::upload_scene_chunk),
+        )
         .route("/v1/scenes/{sha256}/confirm", post(scenes::confirm_scene))
         .route("/v1/scenes/{sha256}", get(scenes::read_scene))
         .route("/v1/jobs", post(jobs::submit).get(jobs::list_jobs))
@@ -193,7 +205,7 @@ fn is_length_limit_error(err: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
-async fn read_body_bytes(body: Body, max_bytes: u64) -> ServerResult<Bytes> {
+pub(crate) async fn read_body_bytes(body: Body, max_bytes: u64) -> ServerResult<Bytes> {
     let limit = usize::try_from(max_bytes).unwrap_or(1_048_576);
     match tokio::time::timeout(BODY_READ_TIMEOUT, to_bytes(body, limit)).await {
         Ok(Ok(bytes)) => Ok(bytes),

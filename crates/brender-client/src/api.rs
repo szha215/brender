@@ -10,7 +10,7 @@ use brender_protocol::{
 };
 use reqwest::{
     Client, Method, RequestBuilder, Response, StatusCode, Url,
-    header::{CONTENT_LENGTH, HeaderValue},
+    header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, HeaderValue},
     redirect, retry,
 };
 use serde::de::DeserializeOwned;
@@ -22,6 +22,7 @@ use crate::{
 };
 
 const MAX_KEY_LENGTH: usize = 128;
+const MAX_API_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Retry {
@@ -127,7 +128,9 @@ impl BrenderApi {
 
     pub async fn health(&self) -> Result<HealthAnswer> {
         self.call(
-            self.client.get(self.endpoint("health")),
+            self.client
+                .get(self.endpoint("health"))
+                .header(ACCEPT_ENCODING, "zstd"),
             RequestKind::Idempotent,
         )
         .await
@@ -145,6 +148,7 @@ impl BrenderApi {
             self.client
                 .post(url)
                 .bearer_auth(self.config.api_key.expose())
+                .header(ACCEPT_ENCODING, "zstd")
                 .timeout(PROBE_TIMEOUT)
                 .json(request),
         )
@@ -204,18 +208,21 @@ impl BrenderApi {
         self.client
             .get(self.endpoint(path))
             .bearer_auth(self.config.api_key.expose())
+            .header(ACCEPT_ENCODING, "zstd")
     }
 
     pub(crate) fn post(&self, path: &str) -> RequestBuilder {
         self.client
             .post(self.endpoint(path))
             .bearer_auth(self.config.api_key.expose())
+            .header(ACCEPT_ENCODING, "zstd")
     }
 
     pub(crate) fn put_api(&self, path: &str) -> RequestBuilder {
         self.client
             .put(self.endpoint(path))
             .bearer_auth(self.config.api_key.expose())
+            .header(ACCEPT_ENCODING, "zstd")
     }
 
     pub(crate) fn keyed(&self, path: &str, key: &str) -> Result<RequestBuilder> {
@@ -331,9 +338,9 @@ impl BrenderApi {
                     status,
                     StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
                 )
-                && let Ok(mut body) = response
-                    .json::<serde_json::Map<String, serde_json::Value>>()
-                    .await
+                && let Ok(decoded) = read_api_body(response).await
+                && let Ok(mut body) =
+                    serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&decoded)
             {
                 body.entry("message")
                     .or_insert_with(|| serde_json::Value::String(String::new()));
@@ -348,7 +355,7 @@ impl BrenderApi {
             }
             return Err(error);
         }
-        let bytes = response.bytes().await?;
+        let bytes = read_api_body(response).await?;
         if status.is_success() {
             serde_json::from_slice(&bytes).map_err(|_| ClientError::Json)
         } else {
@@ -362,6 +369,38 @@ impl BrenderApi {
             Err(ClientError::Refused(refusal))
         }
     }
+}
+
+pub(crate) fn response_is_zstd(response: &Response) -> bool {
+    response
+        .headers()
+        .get(CONTENT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("zstd"))
+}
+
+pub(crate) async fn read_api_body(mut response: Response) -> Result<Vec<u8>> {
+    let is_zstd = response_is_zstd(&response);
+    if response
+        .content_length()
+        .is_some_and(|n| n > MAX_API_RESPONSE_BYTES as u64)
+    {
+        return Err(ClientError::TooLarge);
+    }
+    let mut raw = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if raw.len().saturating_add(chunk.len()) > MAX_API_RESPONSE_BYTES {
+            return Err(ClientError::TooLarge);
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    if !is_zstd {
+        return Ok(raw);
+    }
+    zstd_native::decompress_with_limit(&raw, MAX_API_RESPONSE_BYTES).map_err(|err| match err {
+        zstd_native::Error::OutputTooLarge => ClientError::TooLarge,
+        _ => ClientError::Json,
+    })
 }
 
 pub(crate) fn status_error(status: StatusCode) -> Option<ClientError> {

@@ -131,6 +131,7 @@ wire_names!(EndReason, end_reason_matches_serde,
 wire_names!(ImageFormat, image_format_matches_serde,
     Png => "png",
     Jpeg => "jpeg",
+    Webp => "webp",
     Exr => "exr",
 );
 

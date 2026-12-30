@@ -524,3 +524,56 @@ async fn deduplicated_file_skips_upload_progress_and_respects_output_modes() -> 
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn submit_accepts_jpg_jpeg_webp_png_exr_formats_and_downloads_matching_extensions() -> Test {
+    let server = Server::new().await?;
+    for (flag, wire) in [
+        ("jpg", "jpeg"),
+        ("JPEG", "jpeg"),
+        ("webp", "webp"),
+        ("png", "png"),
+        ("exr", "exr"),
+    ] {
+        let child = server.start(&["submit", HASH, "--format", flag])?;
+        let post = server.accept("POST /v1/jobs").await?;
+        assert_eq!(post.json()?.pointer("/render/format"), Some(&json!(wire)));
+        let mut answer = job("queued");
+        *answer.get_mut("format").ok_or("format")? = json!(wire);
+        post.answer(201, answer).await?;
+        finish(child, 0).await?;
+    }
+    for (wire, ext) in [("webp", "webp"), ("jpeg", "jpg")] {
+        let dir = format!("out-{wire}");
+        let child = server.start(&["download", JOB, "--to", &dir])?;
+        let mut running = job("running");
+        *running.get_mut("format").ok_or("format")? = json!(wire);
+        server
+            .reply(&format!("GET /v1/jobs/{JOB}"), running)
+            .await?;
+        server
+            .reply(
+                &format!("GET /v1/jobs/{JOB}/frames"),
+                json!({"frames":[{"number":1,"state":"done","download":server.download("f1")}]}),
+            )
+            .await?;
+        server
+            .accept("GET /f1?signature=secret")
+            .await?
+            .bytes(200, b"abc")
+            .await?;
+        let out = finish(child, 1).await?;
+        assert!(std::str::from_utf8(&out.stdout)?.contains("Downloaded 1 frames"));
+        assert_eq!(
+            fs::read(
+                server
+                    .root
+                    .path()
+                    .join(&dir)
+                    .join(format!("frame_0001.{ext}"))
+            )?,
+            b"abc"
+        );
+    }
+    Ok(())
+}

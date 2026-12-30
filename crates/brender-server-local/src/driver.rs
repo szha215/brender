@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::atomic::Ordering, time::Duration};
 
 use brender_core::{
     limits::allowance_seconds,
@@ -28,6 +28,7 @@ use crate::{
 };
 
 const ROUNDS_IN_REQUEST: u64 = 2;
+const CHUNK_PRUNE_INTERVAL_SECONDS: i64 = 300;
 
 pub fn run_tick(services: &Services, in_request: bool) -> ServerResult<()> {
     let mut id_bytes = [0u8; 16];
@@ -663,6 +664,17 @@ fn run_cleanups(services: &Services) -> ServerResult<()> {
             DueCleanup::Session(session) => clean_session(services, &session.session_id)?,
             DueCleanup::Scene(scene) => clean_scene(services, &scene)?,
         }
+    }
+    let now_sec = services.now().as_second();
+    let prev = services.last_chunk_prune_sec.load(Ordering::Relaxed);
+    if now_sec.saturating_sub(prev) >= CHUNK_PRUNE_INTERVAL_SECONDS
+        && services
+            .last_chunk_prune_sec
+            .compare_exchange(prev, now_sec, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        let chunk_ttl = Duration::from_secs(services.settings.scene_days.saturating_mul(86_400));
+        let _ = services.blobs.prune_expired_chunks(chunk_ttl)?;
     }
     Ok(())
 }

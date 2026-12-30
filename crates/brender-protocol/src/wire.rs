@@ -15,7 +15,9 @@ use crate::{
 pub enum ImageFormat {
     #[default]
     Png,
+    #[serde(alias = "jpg")]
     Jpeg,
+    Webp,
     Exr,
 }
 

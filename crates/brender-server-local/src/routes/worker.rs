@@ -447,6 +447,7 @@ fn frame_key(
     let ext = match spec.render.format {
         ImageFormat::Png => "png",
         ImageFormat::Jpeg => "jpeg",
+        ImageFormat::Webp => "webp",
         ImageFormat::Exr => "exr",
     };
     Ok(format!("jobs/{job_id}/frames/{frame}/{attempt_id}.{ext}"))

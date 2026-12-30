@@ -5,7 +5,7 @@ use futures_util::{
     StreamExt, TryStreamExt,
     stream::{self, BoxStream},
 };
-use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE};
 use serde::Deserialize;
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt},
@@ -41,7 +41,10 @@ impl BrenderApi {
             idle_timeout: ANSWER_TIMEOUT,
             retry: Retry::Never,
         });
-        let mut request = api.get("fleet/events").header(ACCEPT, EVENT_STREAM);
+        let mut request = api
+            .get("fleet/events")
+            .header(ACCEPT, EVENT_STREAM)
+            .header(ACCEPT_ENCODING, "identity");
         if let Some(id) = last_event_id.filter(|id| !id.is_empty()) {
             validate_event_id(id).map_err(|_| ClientError::InvalidRequest)?;
             request = request.header("Last-Event-ID", id);

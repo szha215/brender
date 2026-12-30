@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, atomic::AtomicI64},
+};
 
 use brender_core::{models::UtcTime, settings::Settings, transitions::pools::fleet_snapshot};
 use brender_protocol::client::fleet::FleetSnapshot;
@@ -22,6 +26,7 @@ pub struct Services {
     pub fleet: Arc<FleetHub>,
     pub recent: Arc<RecentPictures>,
     pub shutdown: CancellationToken,
+    pub(crate) last_chunk_prune_sec: Arc<AtomicI64>,
 }
 
 impl Services {
@@ -50,6 +55,7 @@ impl Services {
             fleet: Arc::new(FleetHub::default()),
             recent: Arc::new(RecentPictures::default()),
             shutdown: CancellationToken::new(),
+            last_chunk_prune_sec: Arc::new(AtomicI64::new(i64::MIN)),
         };
         let _ = services.publish_fleet_sync();
         Ok((services, admin_key))

@@ -38,6 +38,84 @@ pub enum SceneState {
     Deleted,
 }
 
+pub type SceneStatus = SceneState;
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SceneChunkRef {
+    pub sha256: Sha256,
+    pub size: Positive,
+}
+
+checked_struct! {
+    #[serde(deny_unknown_fields)]
+    pub struct SceneChunkPlanRequest {
+        pub sha256: Sha256,
+        pub size: Positive,
+        pub chunks: Vec<SceneChunkRef>,
+    }
+}
+
+impl SceneChunkPlanRequest {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if i64::from(self.size) > crate::MAX_SCENE_BYTES {
+            return Err("scene exceeds maximum byte size");
+        }
+        if self.chunks.is_empty() || self.chunks.len() > crate::MAX_SCENE_CHUNKS {
+            return Err("chunks must contain 1 to 32768 entries");
+        }
+        let mut total = 0_i64;
+        let mut seen = std::collections::HashMap::with_capacity(self.chunks.len());
+        for chunk in &self.chunks {
+            let len = i64::from(chunk.size);
+            if len > crate::MAX_SCENE_CHUNK_BYTES {
+                return Err("chunk exceeds maximum byte size");
+            }
+            if let Some(&prev) = seen.get(&chunk.sha256) {
+                if prev != len {
+                    return Err("conflicting sizes for repeated chunk sha256");
+                }
+            } else {
+                seen.insert(&chunk.sha256, len);
+            }
+            total = total.checked_add(len).ok_or("chunk size sum overflow")?;
+        }
+        if total != i64::from(self.size) {
+            return Err("chunk sizes must sum to scene size");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct SceneChunkPlanAnswer {
+    pub status: SceneStatus,
+    pub sha256: Sha256,
+    #[serde(default)]
+    pub missing: Vec<Sha256>,
+}
+
+checked_struct! {
+    #[serde(deny_unknown_fields)]
+    pub struct SceneChunkCommitRequest {
+        pub sha256: Sha256,
+        pub size: Positive,
+        pub chunks: Vec<Sha256>,
+    }
+}
+
+impl SceneChunkCommitRequest {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if i64::from(self.size) > crate::MAX_SCENE_BYTES {
+            return Err("scene exceeds maximum byte size");
+        }
+        if self.chunks.is_empty() || self.chunks.len() > crate::MAX_SCENE_CHUNKS {
+            return Err("chunks must contain 1 to 32768 entries");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct SceneAnswer {
     pub sha256: Sha256,
@@ -151,9 +229,6 @@ impl JobRequest {
             return Err("frames must be nonempty and strictly increasing");
         }
         self.render.validate()?;
-        if self.render.format == Some(ImageFormat::Jpeg) {
-            return Err("jpeg is only supported for previews");
-        }
         Ok(())
     }
 }
@@ -210,6 +285,9 @@ impl CommandRequest {
         check_code_bytes(&self.code)?;
         if let Some(preview) = &self.preview {
             preview.validate()?;
+            if preview.render.format == Some(ImageFormat::Exr) {
+                return Err("exr is not supported for previews");
+            }
         }
         let has_action = !self.code.is_empty() || self.preview.is_some();
         if has_action != (self.kind == CommandKind::Run) {

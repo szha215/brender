@@ -56,6 +56,7 @@ pub async fn execute(api: &BrenderApi, args: Run) -> Result {
             frames: frames.0,
             render: RenderSettingsIn {
                 camera: args.camera,
+                format: args.format,
                 ..render(args.resolution, args.samples)
             },
         }),

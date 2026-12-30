@@ -172,6 +172,13 @@ fn replay<T: DeserializeOwned + Serialize + Debug + PartialEq>(case: &HttpCase) 
         );
         return Ok(());
     }
+    if case.name == "jpeg_batch" {
+        let value = decoded?;
+        let encoded = serde_json::to_value(&value)?;
+        assert_eq!(encoded.pointer("/render/format"), Some(&json!("jpeg")));
+        assert_eq!(serde_json::from_value::<T>(encoded)?, value);
+        return Ok(());
+    }
     if case.error.is_some() {
         let Err(error) = decoded else {
             return Err(format!("accepted {}", case.name).into());

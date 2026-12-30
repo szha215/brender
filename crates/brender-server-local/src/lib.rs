@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 pub mod auth;
 pub mod bell;
+pub mod compression;
 pub mod driver;
 pub mod error;
 pub mod localfs;

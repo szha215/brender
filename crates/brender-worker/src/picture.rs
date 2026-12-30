@@ -76,6 +76,7 @@ pub async fn picture(
         match format {
             ImageFormat::Png => copy = png::repack(copy, size)?,
             ImageFormat::Jpeg => copy = strip_jpeg(copy, size)?,
+            ImageFormat::Webp => copy = png::encode_webp(copy, size)?,
             ImageFormat::Exr => {
                 let header = header(&mut copy)?;
                 if exr(&header) != Some(size) {

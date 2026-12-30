@@ -375,7 +375,7 @@ pub fn resolution(render: &RenderSettings) -> Option<[Dimension; 2]> {
 
 pub fn format(image: ImageFormat) -> Format {
     match image {
-        ImageFormat::Png => Format::Png,
+        ImageFormat::Png | ImageFormat::Webp => Format::Png,
         ImageFormat::Jpeg => Format::Jpeg,
         ImageFormat::Exr => Format::Exr,
     }
@@ -384,6 +384,15 @@ pub fn format(image: ImageFormat) -> Format {
 pub fn extension(image: ImageFormat) -> &'static str {
     match image {
         ImageFormat::Png => "png",
+        ImageFormat::Jpeg => "jpeg",
+        ImageFormat::Webp => "webp",
+        ImageFormat::Exr => "exr",
+    }
+}
+
+pub fn runner_extension(image: ImageFormat) -> &'static str {
+    match image {
+        ImageFormat::Png | ImageFormat::Webp => "png",
         ImageFormat::Jpeg => "jpeg",
         ImageFormat::Exr => "exr",
     }

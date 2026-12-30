@@ -9,7 +9,7 @@ use brender_client::{Overwrite, PictureDelivery, WaitOutcome, command_ended};
 use brender_protocol::{
     client::{CommandAnswer, CommandRequest, CommandState},
     types::{Camera, Dimension, FrameNumber, OperationId, Positive, SessionId},
-    wire::{CommandKind, PreviewSettingsIn, RenderSettingsIn},
+    wire::{CommandKind, ImageFormat, PreviewSettingsIn, RenderSettingsIn},
 };
 use rmcp::model::ProgressNotificationParam;
 use schemars::JsonSchema;
@@ -27,6 +27,25 @@ const PREVIEW_SAMPLES: i64 = 8;
 const SUBMIT_WAIT_SECONDS: i64 = 10;
 const MAX_SAMPLES: i64 = 65_536;
 
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum PreviewFormat {
+    Png,
+    #[serde(alias = "jpeg")]
+    Jpg,
+    Webp,
+}
+
+impl From<PreviewFormat> for ImageFormat {
+    fn from(value: PreviewFormat) -> Self {
+        match value {
+            PreviewFormat::Png => Self::Png,
+            PreviewFormat::Jpg => Self::Jpeg,
+            PreviewFormat::Webp => Self::Webp,
+        }
+    }
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Run {
@@ -43,6 +62,7 @@ pub(super) struct Run {
     #[schemars(range(min = 0, max = MAX_SAMPLES))]
     samples: Option<i64>,
     camera: Option<Camera>,
+    format: Option<PreviewFormat>,
     download_to: Option<PathBuf>,
     #[serde(default)]
     overwrite: bool,
@@ -225,6 +245,7 @@ impl Run {
                 || self.height.is_some()
                 || self.samples.is_some()
                 || self.camera.is_some()
+                || self.format.is_some()
             {
                 return Err("These settings are for a picture. Omit them or pass picture=true");
             }
@@ -253,7 +274,7 @@ impl Run {
                 height,
                 samples,
                 camera: self.camera.take(),
-                format: None,
+                format: self.format.map(ImageFormat::from),
             },
         }))
     }

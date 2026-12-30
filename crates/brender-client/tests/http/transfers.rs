@@ -2,6 +2,7 @@ use std::{fs, time::Duration};
 
 use brender_client::{BrenderApi, ClientConfig, ClientError, Overwrite};
 use brender_protocol::{client::SceneState, wire::Download};
+use md5::Digest;
 use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt, time::sleep};
 
@@ -26,6 +27,11 @@ async fn upload_confirms_uncertain_put_before_renewing_and_accepts_precondition_
     data.resize(1_100_007, b'A');
     fs::write(&scene, &data)?;
     let serve = async {
+        server
+            .accept("POST /v1/scenes/chunks/plan")
+            .await?
+            .answer(404, json!({"code":"not_found","message":"no route"}))
+            .await?;
         for status in [503, 412] {
             let announce = server.accept("POST /v1/scenes").await?;
             assert_eq!(
@@ -51,21 +57,17 @@ async fn upload_confirms_uncertain_put_before_renewing_and_accepts_precondition_
                 put.headers.get("if-none-match").map(String::as_str),
                 Some("*")
             );
-            assert_eq!(put.body.len(), data.len());
             assert!(put.body == data);
             put.bytes(status, "", b"").await?;
             let confirm = server
                 .accept_post(&format!("/v1/scenes/{HASH}/confirm"), b"")
                 .await?;
-            if status == 503 {
-                confirm
-                    .answer(409, json!({"code":"scene_missing","message":"missing"}))
-                    .await?;
+            let (code, body) = if status == 503 {
+                (409, json!({"code":"scene_missing","message":"missing"}))
             } else {
-                confirm
-                    .answer(200, json!({"sha256":HASH,"state":"ready"}))
-                    .await?;
-            }
+                (200, json!({"sha256":HASH,"state":"ready"}))
+            };
+            confirm.answer(code, body).await?;
         }
         Test::Ok(())
     };
@@ -128,7 +130,7 @@ async fn four_downloads_run_before_the_fifth_and_preserve_frame_order() -> Test 
             let get = server.accept("GET /image").await?;
             assert_eq!(
                 get.headers.get("accept-encoding").map(String::as_str),
-                Some("identity")
+                Some("zstd")
             );
             open.push(get);
         }
@@ -368,6 +370,11 @@ async fn bad_signed_header_never_surfaces_in_http_diagnostics() -> Test {
     data.resize(1_100_007, b'A');
     fs::write(&path, data)?;
     let serve = async {
+        server
+            .accept("POST /v1/scenes/chunks/plan")
+            .await?
+            .answer(404, json!({"code":"not_found","message":"no route"}))
+            .await?;
         server
             .accept("POST /v1/scenes")
             .await?
@@ -713,7 +720,6 @@ async fn missing_temporary_path_does_not_mask_a_bad_digest() -> Test {
 }
 
 const BLANK_HASH: &str = "6a91bef812c88d317829322b43a3a14ae047167760d07682bc1e8c00093f605e";
-const BLANK_MD5: &str = "4eeb54846810ef81c5e4a070ab99417b";
 
 #[tokio::test]
 async fn blank_scene_asset_is_zstd_and_upload_scene_bytes_handles_dedup_and_upload() -> Test {
@@ -723,14 +729,16 @@ async fn blank_scene_asset_is_zstd_and_upload_scene_bytes_handles_dedup_and_uplo
     let server = Server::start().await?;
     let api = server.api()?;
     let dedup = async {
-        let announce = server.accept("POST /v1/scenes").await?;
+        let plan = server.accept("POST /v1/scenes/chunks/plan").await?;
         assert_eq!(
-            serde_json::from_slice::<Value>(&announce.body)?,
-            json!({"sha256":BLANK_HASH,"md5":BLANK_MD5,"size":bytes.len()})
+            serde_json::from_slice::<Value>(&plan.body)?.get("sha256"),
+            Some(&json!(BLANK_HASH))
         );
-        announce
-            .answer(200, json!({"sha256":BLANK_HASH,"state":"ready"}))
-            .await
+        plan.answer(
+            200,
+            json!({"status":"ready","sha256":BLANK_HASH,"missing":[]}),
+        )
+        .await
     };
     let (ready, wire) = tokio::join!(api.upload_scene_bytes(bytes), dedup);
     wire?;
@@ -739,6 +747,11 @@ async fn blank_scene_asset_is_zstd_and_upload_scene_bytes_handles_dedup_and_uplo
     assert_eq!(ready.state, SceneState::Ready);
 
     let upload = async {
+        server
+            .accept("POST /v1/scenes/chunks/plan")
+            .await?
+            .answer(404, json!({"code":"not_found","message":"no route"}))
+            .await?;
         server
             .accept("POST /v1/scenes")
             .await?
@@ -761,5 +774,197 @@ async fn blank_scene_asset_is_zstd_and_upload_scene_bytes_handles_dedup_and_uplo
     let (uploaded, wire) = tokio::join!(api.upload_scene_bytes(bytes), upload);
     wire?;
     assert_eq!(uploaded?.sha256.as_ref(), BLANK_HASH);
+    Ok(())
+}
+
+#[tokio::test]
+async fn chunk_plan_fallback_handles_405_and_501_without_retrying() -> Test {
+    for status in [405_u16, 501] {
+        let server = Server::start().await?;
+        let api = server.api()?;
+        let bytes = brender_client::BLANK_CYCLES_BLEND;
+        let serve = async {
+            server
+                .accept("POST /v1/scenes/chunks/plan")
+                .await?
+                .bytes(status, "", b"")
+                .await?;
+            server
+                .accept("POST /v1/scenes")
+                .await?
+                .answer(200, json!({"sha256":BLANK_HASH,"state":"ready"}))
+                .await
+        };
+        let (res, wire) = tokio::join!(api.upload_scene_bytes(bytes), serve);
+        wire?;
+        assert_eq!(res?.state, SceneState::Ready);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn zstd_download_decompresses_valid_and_rejects_bomb_and_corrupt_streams() -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?;
+    let folder = tempfile::tempdir()?;
+    let target = folder.path().join("scene.blend");
+    let raw = [b"BLENDER".as_slice(), &vec![b'Z'; 4096]].concat();
+    let compressed = zstd_native::compress(&raw, 3)?;
+    assert!(compressed.len() < raw.len() / 5);
+    let digest: [u8; 16] = md5::Md5::digest(&raw).into();
+    let md5 = brender_protocol::types::Md5::from(digest);
+    let download: Download = serde_json::from_value(json!({
+        "url": format!("{}/zstd-ok", server.url), "size": raw.len(), "md5": md5
+    }))?;
+    let serve = async {
+        let get = server.accept("GET /zstd-ok").await?;
+        assert_eq!(
+            get.headers.get("accept-encoding").map(String::as_str),
+            Some("zstd")
+        );
+        get.bytes(200, "Content-Encoding: zstd\r\n", &compressed)
+            .await
+    };
+    let (res, wire) = tokio::join!(api.download(&download, &target, Overwrite::Refuse), serve);
+    wire?;
+    res?;
+    assert_eq!(fs::read(&target)?, raw);
+
+    let bomb = zstd_native::compress(&vec![0u8; 8192], 3)?;
+    let small_dl = blob(&server.url)?;
+    for (name, payload) in [
+        ("bomb.blend", bomb.as_slice()),
+        ("corrupt.blend", b"not-zstd-frame".as_slice()),
+    ] {
+        let path = folder.path().join(name);
+        let serve_bad = async {
+            server
+                .accept("GET /raw?signature=secret")
+                .await?
+                .bytes(200, "Content-Encoding: zstd\r\n", payload)
+                .await
+        };
+        let (res, wire) =
+            tokio::join!(api.download(&small_dl, &path, Overwrite::Refuse), serve_bad);
+        wire?;
+        assert!(matches!(res, Err(ClientError::IntegrityMismatch)));
+        assert!(!path.exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch_frame_download_names_webp_and_jpeg_files_correctly() -> Test {
+    for (wire_fmt, expected_name) in [("webp", "frame_0001.webp"), ("jpeg", "frame_0001.jpg")] {
+        let server = Server::start().await?;
+        let api = server.api()?;
+        let folder = tempfile::tempdir()?;
+        let mut status = job("running");
+        *status.get_mut("format").ok_or("format")? = json!(wire_fmt);
+        let serve = async {
+            server
+                .accept(&format!("GET /v1/jobs/{JOB}"))
+                .await?
+                .answer(200, status)
+                .await?;
+            server
+                .accept(&format!("GET /v1/jobs/{JOB}/frames"))
+                .await?
+                .answer(
+                    200,
+                    json!({"frames":[{"number":1,"state":"done","download":{
+                        "url":format!("{}/frame",server.url),"size":3,"md5":ABC_MD5
+                    }}]}),
+                )
+                .await?;
+            server
+                .accept("GET /frame")
+                .await?
+                .bytes(200, "", b"abc")
+                .await
+        };
+        let id = JOB.parse()?;
+        let (files, wire) = tokio::join!(
+            api.download_job_frames(&id, folder.path(), Overwrite::Refuse),
+            serve
+        );
+        wire?;
+        let files = files?;
+        assert_eq!(files, vec![folder.path().join(expected_name)]);
+        assert_eq!(fs::read(folder.path().join(expected_name))?, b"abc");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn api_body_reader_rejects_oversized_identity_and_zstd_json_bombs() -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?;
+    let serve_identity = async {
+        let mut req = server.accept("GET /v1/health").await?;
+        req.stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 16777217\r\nConnection: close\r\n\r\n")
+            .await?;
+        Test::Ok(())
+    };
+    let (res, wire) = tokio::join!(api.health(), serve_identity);
+    wire?;
+    assert!(matches!(res, Err(ClientError::TooLarge)));
+
+    let bomb_raw = vec![b' '; 16 * 1024 * 1024 + 1];
+    let bomb_zstd = zstd_native::compress(&bomb_raw, 3)?;
+    assert!(bomb_zstd.len() < 100_000);
+    let serve_bomb = async {
+        server
+            .accept("GET /v1/health")
+            .await?
+            .bytes(
+                200,
+                "Content-Type: application/json\r\nContent-Encoding: zstd\r\n",
+                &bomb_zstd,
+            )
+            .await
+    };
+    let (res, wire) = tokio::join!(api.health(), serve_bomb);
+    wire?;
+    assert!(matches!(res, Err(ClientError::TooLarge)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn zstd_download_rejects_truncated_frame_and_trailing_garbage() -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?;
+    let folder = tempfile::tempdir()?;
+    let raw = [b"BLENDER".as_slice(), &vec![b'Q'; 4096]].concat();
+    let compressed = zstd_native::compress(&raw, 3)?;
+    let truncated = compressed
+        .get(..compressed.len() - 4)
+        .ok_or("compressed")?
+        .to_vec();
+    let mut with_trailing = compressed;
+    with_trailing.extend_from_slice(b"GARBAGE!");
+    let digest: [u8; 16] = md5::Md5::digest(&raw).into();
+    let md5 = brender_protocol::types::Md5::from(digest);
+    let download: Download = serde_json::from_value(json!({
+        "url": format!("{}/zstd-bad", server.url), "size": raw.len(), "md5": md5
+    }))?;
+    for (name, payload) in [
+        ("truncated.blend", truncated.as_slice()),
+        ("trailing.blend", with_trailing.as_slice()),
+    ] {
+        let path = folder.path().join(name);
+        let serve = async {
+            server
+                .accept("GET /zstd-bad")
+                .await?
+                .bytes(200, "Content-Encoding: zstd\r\n", payload)
+                .await
+        };
+        let (res, wire) = tokio::join!(api.download(&download, &path, Overwrite::Refuse), serve);
+        wire?;
+        assert!(matches!(res, Err(ClientError::IntegrityMismatch)), "{name}");
+        assert!(!path.exists(), "{name}");
+    }
     Ok(())
 }

@@ -237,7 +237,7 @@ pub struct Submit {
     pub resolution: Option<Resolution>,
     #[arg(long, help = "Override scene samples")]
     pub samples: Option<Samples>,
-    #[arg(long, default_value = "png", value_parser = image_format, help = "Output format (png or exr)")]
+    #[arg(long, default_value = "png", value_parser = image_format, help = "Output format (png, jpg, webp, or exr)")]
     pub format: ImageFormat,
     #[arg(long, help = "Override the scene camera")]
     pub camera: Option<Camera>,
@@ -496,6 +496,8 @@ pub struct Run {
     pub resolution: Option<Resolution>,
     #[arg(long, requires = "render", help = "Preview samples")]
     pub samples: Option<Samples>,
+    #[arg(long, requires = "render", value_parser = preview_format, help = "Preview format (png, jpg, or webp)")]
+    pub format: Option<ImageFormat>,
 }
 
 fn utf8_path(path: &str) -> Result<PathBuf, &'static str> {
@@ -536,10 +538,21 @@ fn overwrite_parser() -> impl TypedValueParser<Value = Overwrite> {
 }
 
 fn image_format(name: &str) -> Result<ImageFormat, &'static str> {
-    match name {
+    match name.to_ascii_lowercase().as_str() {
         "png" => Ok(ImageFormat::Png),
+        "jpg" | "jpeg" => Ok(ImageFormat::Jpeg),
+        "webp" => Ok(ImageFormat::Webp),
         "exr" => Ok(ImageFormat::Exr),
-        _ => Err("expected png or exr"),
+        _ => Err("expected png, jpg, webp, or exr"),
+    }
+}
+
+fn preview_format(name: &str) -> Result<ImageFormat, &'static str> {
+    match name.to_ascii_lowercase().as_str() {
+        "png" => Ok(ImageFormat::Png),
+        "jpg" | "jpeg" => Ok(ImageFormat::Jpeg),
+        "webp" => Ok(ImageFormat::Webp),
+        _ => Err("expected png, jpg, or webp"),
     }
 }
 

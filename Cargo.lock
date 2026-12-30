@@ -154,6 +154,7 @@ name = "brender-client"
 version = "0.1.0"
 dependencies = [
  "brender-protocol",
+ "fastcdc",
  "futures-util",
  "md-5",
  "reqwest",
@@ -168,6 +169,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
+ "zstd-native",
 ]
 
 [[package]]
@@ -272,6 +274,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "url",
+ "zstd-native",
 ]
 
 [[package]]
@@ -297,6 +300,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "webp-turbo",
 ]
 
 [[package]]
@@ -495,6 +499,12 @@ name = "fallible-streaming-iterator"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
+
+[[package]]
+name = "fastcdc"
+version = "5.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0431c3132902a1bed6fe77dcfa5d03844e083f263b81288246a2d43dd7d4b2ad"
 
 [[package]]
 name = "fastrand"
@@ -2034,6 +2044,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "webp-turbo"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86db97b80a8661a086b11aff47509fa5304b65564df9c776d53bf6f87d3607f5"
+
+[[package]]
 name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2229,3 +2245,9 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zstd-native"
+version = "0.5.1+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7bdd18fb12c7730d1be38643fa9e668450ec98bce3e9084c239e3f86d6aeb3f"

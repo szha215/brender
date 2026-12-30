@@ -6,4 +6,5 @@ mod integration {
     pub mod integrity_security;
     pub mod security_and_sse;
     pub mod support;
+    pub mod transfer_optimizations;
 }

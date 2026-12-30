@@ -59,13 +59,17 @@ impl Target {
 }
 
 pub(crate) fn is_allowed_file_extension(ext: &str) -> bool {
-    matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png")
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "jpg" | "jpeg" | "png" | "webp"
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ImageKind {
     Jpeg,
     Png,
+    Webp,
 }
 
 impl ImageKind {
@@ -74,6 +78,11 @@ impl ImageKind {
             Some(Self::Jpeg)
         } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
             Some(Self::Png)
+        } else if bytes.len() >= 12
+            && bytes.get(..4) == Some(b"RIFF")
+            && bytes.get(8..12) == Some(b"WEBP")
+        {
+            Some(Self::Webp)
         } else {
             None
         }
@@ -83,6 +92,7 @@ impl ImageKind {
         match self {
             Self::Jpeg => "image/jpeg",
             Self::Png => "image/png",
+            Self::Webp => "image/webp",
         }
     }
 
@@ -90,6 +100,7 @@ impl ImageKind {
         match self {
             Self::Jpeg => "jpeg",
             Self::Png => "png",
+            Self::Webp => "webp",
         }
     }
 
@@ -97,6 +108,7 @@ impl ImageKind {
         match self {
             Self::Jpeg => "jpg",
             Self::Png => "png",
+            Self::Webp => "webp",
         }
     }
 }
@@ -124,6 +136,7 @@ fn check_extension(path: &Path, kind: ImageKind) -> Result<(), String> {
     let expected = match text.to_ascii_lowercase().as_str() {
         "jpg" | "jpeg" => Some(ImageKind::Jpeg),
         "png" => Some(ImageKind::Png),
+        "webp" => Some(ImageKind::Webp),
         _ => None,
     };
     if expected != Some(kind) {

@@ -628,9 +628,18 @@ fn resolve_preview(
                 ImageFormat::Png
             }
         }
+        Some(ImageFormat::Exr) => {
+            return Err(ApiError::invalid_request("exr is not supported for previews").into());
+        }
         Some(ImageFormat::Jpeg) if !knows_jpeg => {
             return Err(ApiError::invalid_request(
                 "the worker image of this session cannot write JPEG: use --format png",
+            )
+            .into());
+        }
+        Some(ImageFormat::Webp) if !knows_jpeg => {
+            return Err(ApiError::invalid_request(
+                "the worker image of this session cannot write WebP: use --format png",
             )
             .into());
         }

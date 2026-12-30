@@ -247,8 +247,9 @@ impl BrenderApi {
         };
         let extension = match job.format {
             ImageFormat::Png => "png",
+            ImageFormat::Jpeg => "jpg",
+            ImageFormat::Webp => "webp",
             ImageFormat::Exr => "exr",
-            ImageFormat::Jpeg => return Err(ClientError::Json),
         };
         let slots = Semaphore::new(DEFAULT_DOWNLOAD_CONCURRENCY);
         let mut files = Vec::new();

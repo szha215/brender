@@ -566,13 +566,12 @@ async fn start_session_accepts_built_in_blank_scene() -> Test {
     const BLANK_HASH: &str = "6a91bef812c88d317829322b43a3a14ae047167760d07682bc1e8c00093f605e";
     let mut rpc = Rpc::open().await?;
     rpc.call("start_session", json!({"scene":"blank"})).await?;
-    let announce = rpc.accept("POST /v1/scenes").await?;
+    let plan = rpc.accept("POST /v1/scenes/chunks/plan").await?;
     assert_eq!(
-        serde_json::from_slice::<Value>(&announce.body)?.get("sha256"),
+        serde_json::from_slice::<Value>(&plan.body)?.get("sha256"),
         Some(&json!(BLANK_HASH))
     );
-    announce
-        .json(json!({"sha256":BLANK_HASH,"state":"ready"}))
+    plan.json(json!({"status":"ready","sha256":BLANK_HASH,"missing":[]}))
         .await?;
     let start = rpc.accept("POST /v1/sessions").await?;
     assert_eq!(

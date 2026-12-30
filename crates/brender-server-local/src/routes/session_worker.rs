@@ -633,8 +633,58 @@ pub fn picture_dimensions(format: ImageFormat, data: &[u8]) -> Option<(u32, u32)
     match format {
         ImageFormat::Png => png_dimensions(data),
         ImageFormat::Jpeg => jpeg_dimensions(data),
+        ImageFormat::Webp => webp_dimensions(data),
         ImageFormat::Exr => exr_dimensions(data),
     }
+}
+
+fn webp_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.get(..4) != Some(b"RIFF") || data.get(8..12) != Some(b"WEBP") {
+        return None;
+    }
+    let riff_size = u64::from(u32::from_le_bytes(*data.get(4..8)?.first_chunk()?));
+    if riff_size.checked_add(8)? != u64::try_from(data.len()).ok()? {
+        return None;
+    }
+    let fourcc = data.get(12..16)?;
+    let chunk_size = usize::try_from(u32::from_le_bytes(*data.get(16..20)?.first_chunk()?)).ok()?;
+    let payload = data.get(20..20_usize.checked_add(chunk_size)?)?;
+    let (w, h) = match fourcc {
+        b"VP8 " => {
+            let hdr = payload.get(..10)?;
+            if (hdr.first()? & 1) != 0 || hdr.get(3..6) != Some(&[0x9d, 0x01, 0x2a]) {
+                return None;
+            }
+            let w = u32::from(u16::from_le_bytes(*hdr.get(6..8)?.first_chunk()?) & 0x3fff);
+            let h = u32::from(u16::from_le_bytes(*hdr.get(8..10)?.first_chunk()?) & 0x3fff);
+            (w, h)
+        }
+        b"VP8L" => {
+            let hdr = payload.get(..5)?;
+            if hdr.first() != Some(&0x2f) {
+                return None;
+            }
+            let bits = u32::from_le_bytes(*hdr.get(1..5)?.first_chunk()?);
+            ((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1)
+        }
+        b"VP8X" => {
+            if chunk_size != 10 {
+                return None;
+            }
+            let hdr = payload.get(..10)?;
+            let w = (u32::from(*hdr.get(4)?)
+                | (u32::from(*hdr.get(5)?) << 8)
+                | (u32::from(*hdr.get(6)?) << 16))
+                + 1;
+            let h = (u32::from(*hdr.get(7)?)
+                | (u32::from(*hdr.get(8)?) << 8)
+                | (u32::from(*hdr.get(9)?) << 16))
+                + 1;
+            (w, h)
+        }
+        _ => return None,
+    };
+    (w > 0 && h > 0 && w <= 16_384 && h <= 16_384).then_some((w, h))
 }
 
 fn png_dimensions(data: &[u8]) -> Option<(u32, u32)> {

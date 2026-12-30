@@ -41,8 +41,15 @@ def render(frame, width, height):
             + chunk(b"IEND", b""))
 
 
-def used(size):
-    return dict(resolution=size, samples=4, camera="Camera", format="PNG",
+def render_jpeg(width, height):
+    com = b"\xff\xfe\x00\x0eBlender:File"
+    sof = b"\xff\xc0\x00\x0b\x08" + struct.pack(">HH", height, width) + b"\x01\x01\x11\x00"
+    sos = b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x2a"
+    return b"\xff\xd8" + com + sof + sos + b"\xff\xd9"
+
+
+def used(size, fmt="PNG"):
+    return dict(resolution=size, samples=4, camera="Camera", format=fmt,
                 blender_version="5.3.1", engine="CYCLES", device="CPU" if mode == "cpu" else "METAL",
                 device_names=["GPU"], test_only_cpu=mode == "flag", color_mode="RGB", color_depth="8")
 
@@ -54,6 +61,7 @@ if mode == "flood":
     os.write(2, b"\xff" * 200000 + b"\n")
     os.write(1, b"\n".join([b"x" * 3000] * 210) + b"\nlast\n")
 send(dict(event="ready", protocol=1, blender_version="5.3.0" if mode == "version" else "5.3.1"))
+opened_format = "PNG"
 for line in channel.makefile("rb"):
     req = json.loads(line)
     op, ident = req["op"], req["id"]
@@ -82,7 +90,8 @@ for line in channel.makefile("rb"):
             os._exit(2)
         assert req["device"] == "METAL" and req["protocol"] == 1
         if op == "open":
-            result = dict(used=used([16, 16]))
+            opened_format = req.get("format", "PNG")
+            result = dict(used=used([16, 16], opened_format))
     elif op == "run_code":
         if req["code"] == "sleep":
             time.sleep(30)
@@ -109,9 +118,10 @@ for line in channel.makefile("rb"):
         if mode == "preview_crash" and frame == 2:
             os._exit(2)
         size = [16, 16] if op == "render_frame" else [512, {1: 200, 2: 201, 3: 420}[frame]]
-        image = render(frame, *size)
+        fmt = opened_format if op == "render_frame" else req.get("format", "PNG")
+        image = render_jpeg(*size) if fmt == "JPEG" else render(frame, *size)
         Path(req["output"]).write_bytes(image)
-        result = dict(frame=frame, seconds=0.01, bytes=len(image), used=used(size),
+        result = dict(frame=frame, seconds=0.01, bytes=len(image), used=used(size, fmt),
                       parts=dict(prepare_ms=2, sampling_ms=3, save_ms=1))
         if mode == "markers":
             result["used"]["camera"] = f"Camera-{frame}"

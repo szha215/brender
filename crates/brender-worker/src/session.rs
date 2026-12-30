@@ -29,7 +29,7 @@ use crate::{
     blender_process::BlenderProcess,
     duration, hex, millis, operation,
     picture::{self, Artifact},
-    supervisor::{Phase, Worker, extension, format, path_text, resolution},
+    supervisor::{Phase, Worker, extension, format, path_text, resolution, runner_extension},
 };
 
 pub const GRACE: Duration = Duration::from_secs(240);
@@ -336,11 +336,12 @@ impl Session<'_> {
     ) -> Result<(PictureName, Artifact)> {
         self.worker.phase(Phase::Rendering)?;
         let suffix = extension(render.format);
+        let runner_suffix = runner_extension(render.format);
         let name = format!("{:04}.{suffix}", i64::from(frame)).parse()?;
         let path = self
             .runner
             .workspace()
-            .join(format!("{}.{suffix}", operation()?));
+            .join(format!("{}.{runner_suffix}", operation()?));
         let output = path_text(&path)?;
         let reply = budget
             .request(&mut self.runner, |id| RunnerRequest::RenderPreview {

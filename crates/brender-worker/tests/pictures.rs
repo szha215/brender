@@ -453,3 +453,267 @@ async fn palette_transparency_and_sub_byte_pngs_require_complete_streams() -> Te
     }
     Ok(())
 }
+
+fn encode_sized(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    color: ColorType,
+    depth: BitDepth,
+) -> Test<Vec<u8>> {
+    let mut data = Vec::new();
+    let mut encoder = png::Encoder::new(&mut data, width, height);
+    encoder.set_color(color);
+    encoder.set_depth(depth);
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(pixels)?;
+    writer.finish()?;
+    Ok(data)
+}
+
+fn gradient_pixels(width: u32, height: u32, alpha: impl Fn(u32, u32) -> u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity((width * height * 4) as usize);
+    let mut state = 0x1234_5678_9abc_def0_u64;
+    for y in 0..height {
+        for x in 0..width {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let noise = u8::try_from((state >> 56) & 0x3f).unwrap_or(0);
+            let r = u8::try_from((x * 2 + y) % 192)
+                .unwrap_or(0)
+                .saturating_add(noise);
+            let g = u8::try_from((x + y * 3) % 192)
+                .unwrap_or(0)
+                .saturating_add(noise >> 1);
+            let b = u8::try_from((x * 3 + y * 2) % 192)
+                .unwrap_or(0)
+                .saturating_add(noise);
+            out.extend_from_slice(&[r, g, b, alpha(x, y)]);
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn png_repack_strips_opaque_alpha_and_preserves_single_semitransparent_pixel() -> Test {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("alpha.png");
+    let opaque8 = gradient_pixels(64, 64, |_, _| 255);
+    let png8 = encode_sized(64, 64, &opaque8, ColorType::Rgba, BitDepth::Eight)?;
+    std::fs::write(&path, &png8)?;
+    let repacked = inspect(&path, [64, 64], ImageFormat::Png).await?;
+    let repacked_bytes = std::fs::read(repacked.path())?;
+    assert!(repacked_bytes.len() < png8.len());
+    let mut reader = png::Decoder::new(Cursor::new(repacked_bytes)).read_info()?;
+    let mut rgb = vec![0; reader.output_buffer_size().ok_or("buf")?];
+    let info = reader.next_frame(&mut rgb)?;
+    assert_eq!(
+        (info.color_type, info.bit_depth),
+        (ColorType::Rgb, BitDepth::Eight)
+    );
+    let expected_rgb: Vec<u8> = opaque8
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|&[r, g, b, _]| [r, g, b])
+        .collect();
+    assert_eq!(rgb.get(..info.buffer_size()), Some(expected_rgb.as_slice()));
+
+    let mut almost_opaque8 = opaque8;
+    *almost_opaque8.last_mut().ok_or("alpha")? = 254;
+    let semi_png8 = encode_sized(64, 64, &almost_opaque8, ColorType::Rgba, BitDepth::Eight)?;
+    std::fs::write(&path, &semi_png8)?;
+    let kept = inspect(&path, [64, 64], ImageFormat::Png).await?;
+    let mut reader = png::Decoder::new(Cursor::new(std::fs::read(kept.path())?)).read_info()?;
+    let mut rgba = vec![0; reader.output_buffer_size().ok_or("buf")?];
+    let info = reader.next_frame(&mut rgba)?;
+    assert_eq!(
+        (info.color_type, info.bit_depth),
+        (ColorType::Rgba, BitDepth::Eight)
+    );
+    assert_eq!(
+        rgba.get(..info.buffer_size()),
+        Some(almost_opaque8.as_slice())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn png_repack_strips_16bit_opaque_alpha_and_preserves_16bit_transparency() -> Test {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("alpha16.png");
+    let mut opaque16 = Vec::with_capacity(32 * 32 * 8);
+    let mut state = 0xfeed_face_cafe_beef_u64;
+    for _ in 0..(32 * 32u16) {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let r = u16::try_from((state >> 48) & 0xffff).unwrap_or(0);
+        let g = u16::try_from((state >> 32) & 0xffff).unwrap_or(0);
+        let b = u16::try_from((state >> 16) & 0xffff).unwrap_or(0);
+        opaque16.extend_from_slice(&r.to_be_bytes());
+        opaque16.extend_from_slice(&g.to_be_bytes());
+        opaque16.extend_from_slice(&b.to_be_bytes());
+        opaque16.extend_from_slice(&0xffffu16.to_be_bytes());
+    }
+    let png16 = encode_sized(32, 32, &opaque16, ColorType::Rgba, BitDepth::Sixteen)?;
+    std::fs::write(&path, &png16)?;
+    let repacked = inspect(&path, [32, 32], ImageFormat::Png).await?;
+    let repacked_bytes = std::fs::read(repacked.path())?;
+    assert!(repacked_bytes.len() < png16.len());
+    let mut reader = png::Decoder::new(Cursor::new(repacked_bytes)).read_info()?;
+    let mut rgb16 = vec![0; reader.output_buffer_size().ok_or("buf")?];
+    let info = reader.next_frame(&mut rgb16)?;
+    assert_eq!(
+        (info.color_type, info.bit_depth),
+        (ColorType::Rgb, BitDepth::Sixteen)
+    );
+    let expected_rgb16: Vec<u8> = opaque16
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .flat_map(|&[r0, r1, g0, g1, b0, b1, _, _]| [r0, r1, g0, g1, b0, b1])
+        .collect();
+    assert_eq!(
+        rgb16.get(..info.buffer_size()),
+        Some(expected_rgb16.as_slice())
+    );
+
+    let mut semi16 = opaque16;
+    *semi16.last_mut().ok_or("alpha16")? = 0xfe;
+    std::fs::write(
+        &path,
+        encode_sized(32, 32, &semi16, ColorType::Rgba, BitDepth::Sixteen)?,
+    )?;
+    let kept = inspect(&path, [32, 32], ImageFormat::Png).await?;
+    let mut reader = png::Decoder::new(Cursor::new(std::fs::read(kept.path())?)).read_info()?;
+    let mut kept16 = vec![0; reader.output_buffer_size().ok_or("buf")?];
+    let info = reader.next_frame(&mut kept16)?;
+    assert_eq!(
+        (info.color_type, info.bit_depth),
+        (ColorType::Rgba, BitDepth::Sixteen)
+    );
+    assert_eq!(kept16.get(..info.buffer_size()), Some(semi16.as_slice()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn webp_encodes_rgb_opaque_rgba_transparent_rgba_16bit_and_grayscale() -> Test {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("input.png");
+    let rgba_opaque = gradient_pixels(128, 96, |_, _| 255);
+    let png_opaque = encode_sized(128, 96, &rgba_opaque, ColorType::Rgba, BitDepth::Eight)?;
+    std::fs::write(&path, &png_opaque)?;
+    let out_opaque = inspect(&path, [128, 96], ImageFormat::Webp).await?;
+    let bytes = std::fs::read(out_opaque.path())?;
+    assert_eq!(bytes.get(..4), Some(b"RIFF".as_slice()));
+    assert_eq!(bytes.get(8..12), Some(b"WEBP".as_slice()));
+    assert!(bytes.len() < png_opaque.len());
+    let img = webp_turbo::read(&bytes, webp_turbo::DecodeLimits::default())?;
+    assert_eq!((img.width(), img.height()), (128, 96));
+    assert!(!img.has_alpha());
+
+    let rgba_alpha = gradient_pixels(128, 96, |x, _| if x < 64 { 0 } else { 200 });
+    std::fs::write(
+        &path,
+        encode_sized(128, 96, &rgba_alpha, ColorType::Rgba, BitDepth::Eight)?,
+    )?;
+    let out_alpha = inspect(&path, [128, 96], ImageFormat::Webp).await?;
+    let bytes = std::fs::read(out_alpha.path())?;
+    let img = webp_turbo::read(&bytes, webp_turbo::DecodeLimits::default())?;
+    assert_eq!((img.width(), img.height()), (128, 96));
+    assert!(img.has_alpha());
+    let decoded = img.to_rgba8(webp_turbo::AlphaOutput::Straight)?;
+    assert_eq!(decoded.get(3), Some(&0));
+    assert_eq!(decoded.get(64 * 4 + 3), Some(&200));
+
+    let rgb8: Vec<u8> = rgba_opaque
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|&[r, g, b, _]| [r, g, b])
+        .collect();
+    let gray8: Vec<u8> = (0..128 * 96)
+        .map(|i| u8::try_from(i % 256).unwrap_or(0))
+        .collect();
+    let rgba16: Vec<u8> = rgba_opaque.iter().flat_map(|&b| [b, b]).collect();
+    for (pixels, color, depth) in [
+        (rgb8, ColorType::Rgb, BitDepth::Eight),
+        (gray8, ColorType::Grayscale, BitDepth::Eight),
+        (rgba16, ColorType::Rgba, BitDepth::Sixteen),
+    ] {
+        std::fs::write(&path, encode_sized(128, 96, &pixels, color, depth)?)?;
+        let out = inspect(&path, [128, 96], ImageFormat::Webp).await?;
+        let webp = std::fs::read(out.path())?;
+        let img = webp_turbo::read(&webp, webp_turbo::DecodeLimits::default())?;
+        assert_eq!((img.width(), img.height()), (128, 96));
+    }
+    let indexed = grayscale(16, 16, BitDepth::Eight, true, false)?;
+    std::fs::write(&path, indexed)?;
+    assert!(matches!(
+        inspect(&path, [16, 16], ImageFormat::Webp).await,
+        Err(Error::Picture)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn grayscale_alpha_opaque_strip_works_for_8bit_and_16bit_png_and_webp() -> Test {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("ga.png");
+    let mut state = 0x1357_2468_9ace_bdf0_u64;
+    let mut ga8 = Vec::with_capacity(64 * 64 * 2);
+    let mut ga16 = Vec::with_capacity(32 * 32 * 4);
+    for _ in 0..(64 * 64) {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        ga8.extend_from_slice(&[u8::try_from((state >> 56) & 0xff).unwrap_or(0), 255]);
+    }
+    for _ in 0..(32 * 32) {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        let g = u16::try_from((state >> 48) & 0xffff).unwrap_or(0);
+        ga16.extend_from_slice(&g.to_be_bytes());
+        ga16.extend_from_slice(&0xffffu16.to_be_bytes());
+    }
+    for (size, pixels, depth) in [
+        ([64, 64], ga8.as_slice(), BitDepth::Eight),
+        ([32, 32], ga16.as_slice(), BitDepth::Sixteen),
+    ] {
+        let orig = encode_sized(size[0], size[1], pixels, ColorType::GrayscaleAlpha, depth)?;
+        std::fs::write(&path, &orig)?;
+        let repacked = inspect(&path, size, ImageFormat::Png).await?;
+        let out_bytes = std::fs::read(repacked.path())?;
+        assert!(out_bytes.len() < orig.len());
+        let mut reader = png::Decoder::new(Cursor::new(out_bytes)).read_info()?;
+        let mut buf = vec![0; reader.output_buffer_size().ok_or("buf")?];
+        let info = reader.next_frame(&mut buf)?;
+        assert_eq!(
+            (info.color_type, info.bit_depth),
+            (ColorType::Grayscale, depth)
+        );
+        let webp_art = inspect(&path, size, ImageFormat::Webp).await?;
+        let webp_bytes = std::fs::read(webp_art.path())?;
+        let img = webp_turbo::read(&webp_bytes, webp_turbo::DecodeLimits::default())?;
+        assert_eq!((img.width(), img.height()), (size[0], size[1]));
+        assert!(!img.has_alpha());
+    }
+    let mut semi8 = ga8;
+    *semi8.last_mut().ok_or("alpha")? = 128;
+    std::fs::write(
+        &path,
+        encode_sized(64, 64, &semi8, ColorType::GrayscaleAlpha, BitDepth::Eight)?,
+    )?;
+    let kept = inspect(&path, [64, 64], ImageFormat::Png).await?;
+    let reader = png::Decoder::new(Cursor::new(std::fs::read(kept.path())?)).read_info()?;
+    assert_eq!(reader.info().color_type, ColorType::GrayscaleAlpha);
+    let semi_webp = inspect(&path, [64, 64], ImageFormat::Webp).await?;
+    let semi_bytes = std::fs::read(semi_webp.path())?;
+    let img = webp_turbo::read(&semi_bytes, webp_turbo::DecodeLimits::default())?;
+    assert!(img.has_alpha());
+    Ok(())
+}

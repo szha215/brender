@@ -20,7 +20,7 @@ use crate::{
     Error, Result,
     blender_process::BlenderProcess,
     millis, operation, picture,
-    supervisor::{Phase, Worker, extension, path_text},
+    supervisor::{Phase, Worker, path_text, runner_extension},
 };
 
 struct Batch<'a> {
@@ -192,7 +192,7 @@ impl Batch<'_> {
         let path = runner.workspace().join(format!(
             "{}.{}",
             attempt.id,
-            extension(self.settings.format)
+            runner_extension(self.settings.format)
         ));
         let output = path_text(&path)?;
         let started = Instant::now();

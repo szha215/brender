@@ -66,7 +66,7 @@ async fn collapses_only_cycles_progress_and_recovers_corrupt_inline_bytes() -> T
     let get = rpc.accept("GET /image?signed-secret").await?;
     assert_eq!(
         get.headers.get("accept-encoding").map(String::as_str),
-        Some("identity")
+        Some("zstd")
     );
     get.bytes(200, PNG).await?;
     let (text, images) = rpc.success().await?;
@@ -302,10 +302,6 @@ async fn execute_download_to_rejects_invalid_arguments_before_submission() -> Te
         (
             json!({"session_id":SESSION,"download_to":dir.path().join("frame.exr")}),
             ".exr",
-        ),
-        (
-            json!({"session_id":SESSION,"download_to":dir.path().join("frame.webp")}),
-            ".webp",
         ),
         (
             json!({"session_id":SESSION,"download_to":dir.path().join("frame.avif")}),
@@ -565,4 +561,83 @@ async fn execute_download_to_allows_symlink_parent_and_refuses_dir_child_symlink
     assert!(text.contains("regular file"), "{text}");
     assert_eq!(fs::read(&victim)?, b"keep");
     rpc.close().await
+}
+
+const WEBP: &[u8] = b"RIFF\x0c\x00\x00\x00WEBPVP8 ";
+const WEBP_MD5: &str = "1aaa38fe7a8e313c9cb2769220e9f6d3";
+
+fn webp_pic(rpc: &Rpc) -> Value {
+    json!({"name":"0001.webp","data":STANDARD.encode(WEBP),"download":{
+        "url":format!("{}/unused",rpc.url),"size":WEBP.len(),"md5":WEBP_MD5}})
+}
+
+#[tokio::test]
+async fn execute_supports_webp_jpg_png_formats_and_webp_download_to() -> Test {
+    let mut rpc = Rpc::open().await?;
+    rpc.call(
+        "execute_blender_code",
+        json!({"session_id":SESSION,"picture":false,"format":"webp"}),
+    )
+    .await?;
+    assert!(rpc.failure().await?.contains("picture=true"));
+    for (arg_fmt, expected_wire) in [
+        ("webp", "webp"),
+        ("jpg", "jpeg"),
+        ("jpeg", "jpeg"),
+        ("png", "png"),
+    ] {
+        rpc.call(
+            "execute_blender_code",
+            json!({"session_id":SESSION,"command_id":"draw","format":arg_fmt}),
+        )
+        .await?;
+        let req = rpc.accept(&route()).await?;
+        let body: Value = serde_json::from_slice(&req.body)?;
+        assert_eq!(
+            body.pointer("/preview/render/format"),
+            Some(&json!(expected_wire))
+        );
+        req.json(single_run(&webp_pic(&rpc))).await?;
+        let (text, images) = rpc.success().await?;
+        assert_image(images.first(), "image/webp", WEBP)?;
+        assert!(text.contains("(webp, 16 bytes)"), "{text}");
+    }
+    assert_webp_download_to(&mut rpc).await?;
+    rpc.close().await
+}
+
+async fn assert_webp_download_to(rpc: &mut Rpc) -> Test {
+    let dir = tempfile::tempdir()?;
+    let webp_file = dir.path().join("shot.webp");
+    rpc.call(
+        "execute_blender_code",
+        json!({"session_id":SESSION,"command_id":"draw","format":"webp","download_to":webp_file}),
+    )
+    .await?;
+    rpc.accept(&route())
+        .await?
+        .json(single_run(&webp_pic(rpc)))
+        .await?;
+    let (text, images) = rpc.success().await?;
+    assert_image(images.first(), "image/webp", WEBP)?;
+    assert_eq!(fs::read(&webp_file)?, WEBP);
+    assert!(text.contains(&format!("saved to {}", webp_file.display())));
+
+    let wrong_ext = dir.path().join("wrong.png");
+    rpc.call(
+        "execute_blender_code",
+        json!({"session_id":SESSION,"command_id":"draw","format":"webp","download_to":wrong_ext}),
+    )
+    .await?;
+    rpc.accept(&route())
+        .await?
+        .json(single_run(&webp_pic(rpc)))
+        .await?;
+    let (text, _) = rpc.result(super::Outcome::Error).await?;
+    assert!(
+        text.contains("does not match rendered webp image"),
+        "{text}"
+    );
+    assert!(!wrong_ext.exists());
+    Ok(())
 }

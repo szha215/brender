@@ -824,11 +824,13 @@ async fn start_blank_uploads_built_in_cycles_scene() -> Test {
     const BLANK_HASH: &str = "6a91bef812c88d317829322b43a3a14ae047167760d07682bc1e8c00093f605e";
     let server = Server::new().await?;
     let child = server.start(&["session", "start", "--blank", "--compact"])?;
-    let announce = server.accept("POST /v1/scenes").await?;
-    assert_eq!(announce.json()?.get("sha256"), Some(&json!(BLANK_HASH)));
-    announce
-        .answer(200, json!({"sha256":BLANK_HASH,"state":"ready"}))
-        .await?;
+    let plan = server.accept("POST /v1/scenes/chunks/plan").await?;
+    assert_eq!(plan.json()?.get("sha256"), Some(&json!(BLANK_HASH)));
+    plan.answer(
+        200,
+        json!({"status":"ready","sha256":BLANK_HASH,"missing":[]}),
+    )
+    .await?;
     let post = server.accept("POST /v1/sessions").await?;
     assert_eq!(post.json()?.get("scene_sha256"), Some(&json!(BLANK_HASH)));
     post.answer(201, session("ready")).await?;
@@ -836,5 +838,47 @@ async fn start_blank_uploads_built_in_cycles_scene() -> Test {
         result(child, 0).await?.get("session_id"),
         Some(&json!(SESSION))
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_run_supports_webp_jpg_png_formats_and_rejects_exr() -> Test {
+    let server = Server::new().await?;
+    for (flag, wire) in [("webp", "webp"), ("jpg", "jpeg"), ("png", "png")] {
+        let child = server.start(&[
+            "session",
+            "run",
+            SESSION,
+            "--render",
+            "1",
+            "--format",
+            flag,
+            "--id",
+            "fmt-run",
+            "--compact",
+        ])?;
+        let post = server
+            .accept(&format!(
+                "POST /v1/sessions/{SESSION}/commands?pictures=inline"
+            ))
+            .await?;
+        assert_eq!(
+            post.json()?.pointer("/preview/render/format"),
+            Some(&json!(wire))
+        );
+        post.answer(
+            200,
+            json!({"command_id":"fmt-run","generation":1,"sequence":1,"state":"done",
+            "kind":"run","submitted_at":TIME,"cursor":"done","pictures":[]}),
+        )
+        .await?;
+        let data = result(child, 0).await?;
+        assert_eq!(data.get("state"), Some(&json!("done")));
+    }
+    let bad = server.start(&[
+        "session", "run", SESSION, "--render", "1", "--format", "exr",
+    ])?;
+    let out = finish(bad, 3).await?;
+    assert!(std::str::from_utf8(&out.stderr)?.contains("expected png, jpg, or webp"));
     Ok(())
 }

@@ -9,6 +9,9 @@ pub const FRAME_PARTS_HEADER: &str = "X-Brender-Frame-Parts";
 pub const API_SOCKET: &str = "/run/brender/api.sock";
 
 pub const MAX_CODE_BYTES: usize = 262_144;
+pub const MAX_SCENE_BYTES: i64 = 4_294_967_296;
+pub const MAX_SCENE_CHUNKS: usize = 32_768;
+pub const MAX_SCENE_CHUNK_BYTES: i64 = 1_048_576;
 pub const MAX_PREVIEW_FRAMES: usize = 20;
 pub const MAX_COMMAND_PICTURES: usize = 20;
 pub const MAX_ERROR_CHARS: usize = 1_000;

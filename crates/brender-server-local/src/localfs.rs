@@ -1,9 +1,9 @@
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Component, Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -17,7 +17,24 @@ use md5::{Digest as _, Md5};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
-use crate::error::{ServerError, ServerResult};
+use crate::error::{ApiError, ServerError, ServerResult};
+
+const CHUNK_COPY_BYTES: usize = 64 * 1024;
+const MAX_CHUNK_BYTES: usize = 1_048_576;
+
+pub struct AssembledScene {
+    path: Option<PathBuf>,
+    pub size: u64,
+    pub md5: String,
+}
+
+impl Drop for AssembledScene {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReceiveError {
@@ -261,6 +278,163 @@ impl LocalBlobs {
         Ok(())
     }
 
+    pub fn has_chunk(&self, project_id: &str, chunk_sha256: &str) -> ServerResult<bool> {
+        let path = self.chunk_path(project_id, chunk_sha256)?;
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+                touch_chunk_mtime(&path)
+            }
+            Ok(_) => Err(ServerError::BlobsUnavailable("invalid chunk entry".into())),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                self.require_folder()?;
+                Ok(false)
+            }
+            Err(err) => Err(ServerError::BlobsUnavailable(err.to_string())),
+        }
+    }
+
+    pub fn write_chunk(
+        &self,
+        project_id: &str,
+        chunk_sha256: &str,
+        bytes: &[u8],
+    ) -> ServerResult<()> {
+        if bytes.is_empty() || bytes.len() > MAX_CHUNK_BYTES {
+            return Err(ApiError::too_large("chunk exceeds 1 MiB").into());
+        }
+        let target = self.chunk_path(project_id, chunk_sha256)?;
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+                if touch_chunk_mtime(&target)? {
+                    return Ok(());
+                }
+            }
+            Ok(_) => return Err(ServerError::BlobsUnavailable("invalid chunk entry".into())),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(ServerError::BlobsUnavailable(err.to_string())),
+        }
+        let parent = target
+            .parent()
+            .ok_or_else(|| ServerError::BlobsUnavailable("missing chunk dir".into()))?;
+        let chunks_root = self.folder.join("chunks");
+        fs::create_dir_all(parent).map_err(|e| ServerError::BlobsUnavailable(e.to_string()))?;
+        set_dir_mode_0700(&chunks_root)
+            .map_err(|e| ServerError::BlobsUnavailable(e.to_string()))?;
+        set_dir_mode_0700(parent).map_err(|e| ServerError::BlobsUnavailable(e.to_string()))?;
+        let temp = self.new_data_path("chunk")?;
+        let write_result = (|| -> io::Result<()> {
+            let mut file = create_private_file(&temp)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            fs::rename(&temp, &target)?;
+            sync_path(parent)
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&temp);
+            return Err(ServerError::BlobsUnavailable(err.to_string()));
+        }
+        Ok(())
+    }
+
+    pub fn assemble_chunks(
+        &self,
+        project_id: &str,
+        chunks: &[String],
+        expected_sha256: &str,
+        expected_size: u64,
+    ) -> ServerResult<AssembledScene> {
+        let temp = self.new_data_path("assemble")?;
+        let mut staged = AssembledScene {
+            path: Some(temp.clone()),
+            size: 0,
+            md5: String::new(),
+        };
+        let mut out =
+            create_private_file(&temp).map_err(|e| ServerError::BlobsUnavailable(e.to_string()))?;
+        let mut sha = Sha256::new();
+        let mut md5 = Md5::new();
+        let mut total = 0u64;
+        let mut buf = vec![0u8; CHUNK_COPY_BYTES];
+        for hash in chunks {
+            let path = self.chunk_path(project_id, hash)?;
+            append_chunk_file(
+                &path,
+                &mut out,
+                &mut sha,
+                &mut md5,
+                &mut total,
+                expected_size,
+                &mut buf,
+            )?;
+        }
+        out.sync_all()
+            .map_err(|e| ServerError::BlobsUnavailable(e.to_string()))?;
+        drop(out);
+        if total != expected_size || hex_lower(&sha.finalize()) != expected_sha256 {
+            return Err(ApiError::invalid_request("scene checksum or size mismatch").into());
+        }
+        let md5_hex = hex_lower(&md5.finalize());
+        let final_path = self.new_data_path(&md5_hex)?;
+        fs::rename(&temp, &final_path).map_err(|e| ServerError::BlobsUnavailable(e.to_string()))?;
+        staged.path = Some(final_path);
+        staged.size = total;
+        staged.md5 = md5_hex;
+        Ok(staged)
+    }
+
+    pub fn publish_assembled(
+        &self,
+        mut assembled: AssembledScene,
+        key: &str,
+    ) -> ServerResult<StoredObject> {
+        let path = assembled
+            .path
+            .take()
+            .ok_or_else(|| ServerError::BlobsUnavailable("missing assembled scene".into()))?;
+        match self.publish(&path, key) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(ServerError::BlobsUnavailable(err.to_string())),
+        }
+        self.stat(key)?
+            .ok_or_else(|| ServerError::BlobsUnavailable("object vanished".into()))
+    }
+
+    pub fn prune_expired_chunks(&self, max_age: Duration) -> ServerResult<usize> {
+        let chunks_root = self.folder.join("chunks");
+        match fs::symlink_metadata(&chunks_root) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+            Ok(_) => return Ok(0),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                self.require_folder()?;
+                return Ok(0);
+            }
+            Err(err) => return Err(ServerError::BlobsUnavailable(err.to_string())),
+        }
+        let now = SystemTime::now();
+        let mut removed = 0;
+        let entries =
+            fs::read_dir(&chunks_root).map_err(|e| ServerError::BlobsUnavailable(e.to_string()))?;
+        for project_entry in entries {
+            let project_entry =
+                project_entry.map_err(|e| ServerError::BlobsUnavailable(e.to_string()))?;
+            let project_path = project_entry.path();
+            let Ok(meta) = fs::symlink_metadata(&project_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            removed += prune_project_chunks(&project_path, now, max_age)?;
+            let _ = fs::remove_dir(&project_path);
+        }
+        Ok(removed)
+    }
+
+    fn chunk_path(&self, project_id: &str, chunk_sha256: &str) -> ServerResult<PathBuf> {
+        self.link_path(&format!("chunks/{project_id}/{chunk_sha256}"))
+    }
+
     fn link_path(&self, key: &str) -> ServerResult<PathBuf> {
         let validated =
             BlobKey::try_from(key).map_err(|_| ServerError::Config("invalid blob key".into()))?;
@@ -359,6 +533,97 @@ impl LocalBlobs {
         let message = serde_json::to_vec(&(method, key, pairs))
             .map_err(|e| ServerError::BlobsUnavailable(e.to_string()))?;
         Ok(hex_lower(&hmac_sha256(&self.secret, &message)))
+    }
+}
+
+fn touch_chunk_mtime(path: &Path) -> ServerResult<bool> {
+    let file = match fs::OpenOptions::new().write(true).open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(ServerError::BlobsUnavailable(err.to_string())),
+    };
+    match file.set_modified(SystemTime::now()) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(ServerError::BlobsUnavailable(err.to_string())),
+    }
+}
+
+fn prune_project_chunks(dir: &Path, now: SystemTime, max_age: Duration) -> ServerResult<usize> {
+    let mut removed = 0;
+    let entries = fs::read_dir(dir).map_err(|e| ServerError::BlobsUnavailable(e.to_string()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| ServerError::BlobsUnavailable(e.to_string()))?;
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_none_or(|s| s.parse::<brender_protocol::types::Sha256>().is_err())
+        {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let expired = meta
+            .modified()
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age >= max_age);
+        if expired {
+            match fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(ServerError::BlobsUnavailable(err.to_string())),
+            }
+        }
+    }
+    Ok(removed)
+}
+
+fn append_chunk_file(
+    path: &Path,
+    out: &mut File,
+    sha: &mut Sha256,
+    md5: &mut Md5,
+    total: &mut u64,
+    expected_size: u64,
+    buf: &mut [u8],
+) -> ServerResult<()> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(ApiError::refusal(
+                brender_core::models::Refusal::SceneMissing,
+                "one or more scene chunks are missing",
+            )
+            .into());
+        }
+        Err(err) => return Err(ServerError::BlobsUnavailable(err.to_string())),
+    };
+    loop {
+        let n = file
+            .read(buf)
+            .map_err(|e| ServerError::BlobsUnavailable(e.to_string()))?;
+        if n == 0 {
+            return Ok(());
+        }
+        let slice = buf
+            .get(..n)
+            .ok_or_else(|| ServerError::BlobsUnavailable("short buffer".into()))?;
+        *total = total
+            .checked_add(n as u64)
+            .ok_or_else(|| ApiError::invalid_request("scene size overflow"))?;
+        if *total > expected_size {
+            return Err(ApiError::invalid_request("scene size mismatch").into());
+        }
+        sha.update(slice);
+        md5.update(slice);
+        out.write_all(slice)
+            .map_err(|e| ServerError::BlobsUnavailable(e.to_string()))?;
     }
 }
 

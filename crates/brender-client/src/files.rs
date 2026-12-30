@@ -18,7 +18,7 @@ use tokio::{
 
 use crate::{
     BrenderApi, ClientError, FIRST_PAUSE, Result,
-    api::{backoff, status_error},
+    api::{backoff, response_is_zstd, status_error},
 };
 
 mod upload;
@@ -186,12 +186,99 @@ impl PartialFile {
         ))
     }
 
+    async fn reset_file(&mut self) -> Result<()> {
+        self.file.rewind().await?;
+        self.file.set_len(0).await?;
+        self.size = 0;
+        self.checksums.md5.reset();
+        if let Some(sha) = &mut self.checksums.sha256 {
+            sha.reset();
+        }
+        Ok(())
+    }
+
+    async fn receive_zstd(
+        &mut self,
+        mut response: Response,
+        expected: u64,
+        progress: &watch::Sender<Instant>,
+    ) -> Result<()> {
+        let mut decoder = zstd_native::StreamDecoder::new();
+        let window_log = expected
+            .max(1024)
+            .checked_next_power_of_two()
+            .map_or(27, u64::trailing_zeros)
+            .clamp(10, 27);
+        decoder.set_window_log_max(window_log);
+        let mut out = vec![0u8; 64 * 1024];
+        while let Some(chunk) = response.chunk().await? {
+            let mut input = chunk.as_ref();
+            while !input.is_empty() {
+                let step = decoder
+                    .decode(input, &mut out)
+                    .map_err(|_| ClientError::IntegrityMismatch)?;
+                input = input
+                    .get(step.read..)
+                    .ok_or(ClientError::IntegrityMismatch)?;
+                self.write_decoded(&out, step.written, expected, progress)
+                    .await?;
+                if step.read == 0 && step.written == 0 {
+                    return Err(ClientError::IntegrityMismatch);
+                }
+            }
+        }
+        loop {
+            let step = decoder
+                .decode(&[], &mut out)
+                .map_err(|_| ClientError::IntegrityMismatch)?;
+            self.write_decoded(&out, step.written, expected, progress)
+                .await?;
+            if step.written == 0 {
+                if !step.at_frame_boundary || self.size != expected {
+                    return Err(ClientError::IntegrityMismatch);
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    async fn write_decoded(
+        &mut self,
+        out: &[u8],
+        written: usize,
+        expected: u64,
+        progress: &watch::Sender<Instant>,
+    ) -> Result<()> {
+        if written == 0 {
+            return Ok(());
+        }
+        let len = written as u64;
+        if len > expected - self.size {
+            return Err(ClientError::IntegrityMismatch);
+        }
+        let bytes = out.get(..written).ok_or(ClientError::IntegrityMismatch)?;
+        self.file.write_all(bytes).await?;
+        self.checksums.update(bytes);
+        self.size += len;
+        progress.send_replace(Instant::now());
+        Ok(())
+    }
+
     async fn receive(
         &mut self,
         mut response: Response,
         expected: u64,
         progress: &watch::Sender<Instant>,
     ) -> Result<()> {
+        if response_is_zstd(&response) {
+            if response.status() == StatusCode::PARTIAL_CONTENT {
+                return Err(ClientError::IntegrityMismatch);
+            }
+            if self.size != 0 {
+                self.reset_file().await?;
+            }
+            return self.receive_zstd(response, expected, progress).await;
+        }
         if response.status() == StatusCode::PARTIAL_CONTENT {
             let range = response
                 .headers()
@@ -202,13 +289,7 @@ impl PartialFile {
                 return Err(ClientError::IntegrityMismatch);
             }
         } else if self.size != 0 {
-            self.file.rewind().await?;
-            self.file.set_len(0).await?;
-            self.size = 0;
-            self.checksums.md5.reset();
-            if let Some(sha) = &mut self.checksums.sha256 {
-                sha.reset();
-            }
+            self.reset_file().await?;
         }
         if response
             .content_length()
@@ -419,11 +500,13 @@ impl BrenderApi {
         if download.url.expose().as_ref() == NO_ADDRESS {
             return Err(ClientError::NotFound);
         }
-        let mut request = self
-            .storage(Method::GET, &download.url)?
-            .header(header::ACCEPT_ENCODING, "identity");
+        let mut request = self.storage(Method::GET, &download.url)?;
         if part.size > 0 {
-            request = request.header(header::RANGE, format!("bytes={}-", part.size));
+            request = request
+                .header(header::ACCEPT_ENCODING, "identity")
+                .header(header::RANGE, format!("bytes={}-", part.size));
+        } else {
+            request = request.header(header::ACCEPT_ENCODING, "zstd");
         }
         let response = self.send(request).await?;
         if !response.status().is_success() {
