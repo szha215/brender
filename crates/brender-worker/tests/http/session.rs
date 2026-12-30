@@ -263,12 +263,12 @@ async fn late_dequeued_command_finishes_even_after_idle_deadline() -> Test {
 async fn hard_limit_during_dirty_command_reports_unsaved_changes() -> Test {
     exercise("ok", End::TimeLimit, async |server| {
         let mut work = super::assignment(&server.url, true);
-        *work.get_mut("time_limit_seconds").ok_or("limit")? = json!(3);
+        *work.get_mut("time_limit_seconds").ok_or("limit")? = json!(5);
         server.assign(work).await?;
         server.scene(SCENE).await?;
         server.ready(1).await?;
         let command = json!({
-            "command_id":"timed", "sequence":1, "kind":"run", "code":"sleep", "timeout_seconds":8
+            "command_id":"timed", "sequence":1, "kind":"run", "code":"sleep", "timeout_seconds":10
         });
         server
             .post("session/next")

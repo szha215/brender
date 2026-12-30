@@ -16,7 +16,7 @@ use brender_capture::{
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::{Errno, fcntl_dupfd_cloexec};
-use rustix::process::{Pid, Resource, WaitOptions, getpgid, getrlimit, waitpid};
+use rustix::process::{Pid, Resource, WaitOptions, getpgid, getrlimit, test_kill_process, waitpid};
 
 const HELPER: &str = env!("CARGO_BIN_EXE_brender-capture");
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
@@ -67,7 +67,7 @@ fn finished_session_drains_late_writes_then_reaps_at_eof() -> Test {
     drop(writer);
     assert_eq!(io::read_to_string(&mut reader)?, "firstlate");
     let deadline = Instant::now() + Duration::from_secs(2);
-    while getpgid(Some(pid)).is_ok() && Instant::now() < deadline {
+    while test_kill_process(pid).is_ok() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(5));
     }
     assert!(matches!(

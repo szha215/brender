@@ -154,7 +154,7 @@ impl Worker for Process {
             return Ok(());
         }
         match kill_process(self.pid, Signal::TERM) {
-            Ok(()) | Err(rustix::io::Errno::SRCH) => (),
+            Ok(()) | Err(rustix::io::Errno::SRCH | rustix::io::Errno::PERM) => (),
             Err(e) => return Err(e.into()),
         }
         tokio::select! {

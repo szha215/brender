@@ -107,7 +107,7 @@ pub(crate) fn clear(dir: &Path, pool: &PoolId) {
 
 pub(crate) fn signal(group: Pid, sig: Signal) -> io::Result<()> {
     match kill_process_group(group, sig) {
-        Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+        Ok(()) | Err(rustix::io::Errno::SRCH | rustix::io::Errno::PERM) => Ok(()),
         Err(e) => Err(e.into()),
     }
 }

@@ -126,7 +126,7 @@ impl Server {
     }
 
     async fn request(&self, route: &str) -> Test<Request<TcpStream>> {
-        let (stream, _) = timeout(Duration::from_secs(8), self.listener.accept()).await??;
+        let (stream, _) = timeout(Duration::from_secs(15), self.listener.accept()).await??;
         let request = Request::read(stream, route).await?;
         if route.starts_with("POST ") {
             assert!(

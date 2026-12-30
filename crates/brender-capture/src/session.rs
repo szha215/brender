@@ -65,7 +65,6 @@ impl CaptureSession {
                 .spawn()?,
         );
         let control = accept_helper(&listener, &mut helper.0)?;
-        control.set_nonblocking(false)?;
         directory.close()?;
         Ok(Self {
             helper,
@@ -93,24 +92,28 @@ impl CaptureSession {
 }
 
 fn read_report(mut control: UnixStream, deadline: Instant) -> Result<CapturedOutput, CaptureError> {
+    control.set_nonblocking(true)?;
+    let events = PollFlags::IN | PollFlags::HUP | PollFlags::ERR;
     let mut report = vec![0; KEPT_BYTES + 9];
     let mut filled = 0;
     while filled < report.len() {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        let ready = retry_on_intr(|| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(0);
+            }
+            let timeout = Timespec::try_from(remaining).map_err(|_| rustix::io::Errno::OVERFLOW)?;
+            poll(&mut [PollFd::new(&control, events)], Some(&timeout))
+        })
+        .map_err(io::Error::from)?;
+        if ready == 0 {
             return Err(CaptureError::HelperTimeout);
         }
-        control.set_read_timeout(Some(remaining))?;
         match control.read(report.split_at_mut(filled).1) {
             Ok(0) => break,
             Ok(count) => filled += count,
-            Err(e) => match e.kind() {
-                ErrorKind::Interrupted => {}
-                ErrorKind::TimedOut | ErrorKind::WouldBlock => {
-                    return Err(CaptureError::HelperTimeout);
-                }
-                _ => return Err(e.into()),
-            },
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+            Err(e) => return Err(e.into()),
         }
     }
     report.truncate(filled);
@@ -181,6 +184,20 @@ mod tests {
             verify_peer(&link, 0),
             Err(CaptureError::PeerMismatch {expected: 0, actual}) if actual == std::process::id()
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn report_is_read_after_the_helper_has_closed_its_socket() -> Result<(), CaptureError> {
+        let (control, peer) = UnixStream::pair()?;
+        let mut tail = crate::RingTail::default();
+        tail.push(b"done");
+        tail.write_report(peer)?;
+
+        let output = read_report(control, Instant::now() + HELPER_TIMEOUT)?;
+        assert_eq!(output.text, "done");
+        assert_eq!(output.total_bytes, 4);
+        assert!(!output.truncated);
         Ok(())
     }
 
