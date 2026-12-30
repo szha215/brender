@@ -45,6 +45,8 @@ macro_rules! number {
     ($name:ident, $min:expr, $max:expr $(, $default:ident)?) => {
         #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize $(, $default)?)]
         #[serde(try_from = "i64")]
+        #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+        #[cfg_attr(feature = "schemars", schemars(extend("minimum" = $min, "maximum" = $max)))]
         pub struct $name(i64);
 
         string_traits!($name, i64);
@@ -53,10 +55,16 @@ macro_rules! number {
             type Error = &'static str;
 
             fn try_from(value: i64) -> Result<Self, Self::Error> {
+                Self::new_const(value)
+            }
+        }
+
+        impl $name {
+            pub const fn new_const(value: i64) -> Result<Self, &'static str> {
                 if value < $min {
                     return Err(concat!(stringify!($name), " below minimum"));
                 }
-                if !(..=$max).contains(&value) {
+                if value > $max {
                     return Err(concat!(stringify!($name), " above maximum"));
                 }
                 Ok(Self(value))
@@ -71,7 +79,7 @@ macro_rules! number {
     };
 }
 
-const MAX_WAIT_SECONDS: i64 = 25;
+pub const MAX_WAIT_SECONDS: i64 = 25;
 
 number!(Count, 0, i64::MAX, Default);
 number!(Positive, 1, i64::MAX);
@@ -88,9 +96,11 @@ pub(crate) fn default_worker_wait_seconds() -> WaitSeconds {
 }
 
 macro_rules! text {
-    ($name:ident, $valid:expr $(, $alias:literal => $full:literal)*) => {
+    ($(#[$schema:meta])* $name:ident, $valid:expr $(, $alias:literal => $full:literal)*) => {
         #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
         #[serde(try_from = "String")]
+        #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+        $(#[$schema])*
         pub struct $name(String);
 
         string_traits!($name, String);
@@ -119,7 +129,7 @@ macro_rules! text {
 
 macro_rules! pattern {
     ($name:ident, $pattern:literal $(, $alias:literal => $full:literal)*) => {
-        text!($name, |s: &str| {
+        text!(#[cfg_attr(feature = "schemars", schemars(extend("pattern" = $pattern)))] $name, |s: &str| {
             static PATTERN: LazyLock<Result<Regex, regex_lite::Error>> =
                 LazyLock::new(|| Regex::new($pattern));
             PATTERN.as_ref().is_ok_and(|regex| regex.is_match(s))
@@ -142,9 +152,17 @@ pattern!(Region, r"^[a-z0-9][a-z0-9-]{0,63}$");
 pattern!(Gpu, r"^[a-z][a-z0-9-]{0,63}$", "l4" => "nvidia-l4", "pro6000" => "nvidia-rtx-pro-6000");
 pattern!(RunnerCode, r"^[a-z_]{1,40}$");
 
-text!(Label, |s: &str| (1..=64).contains(&s.chars().count())
-    && !s.contains(char::is_control));
-text!(Camera, |s: &str| (1..=63).contains(&s.chars().count()));
+text!(
+    #[cfg_attr(feature = "schemars", schemars(extend("minLength" = 1, "maxLength" = 64)))]
+    Label,
+    |s: &str| (1..=64).contains(&s.chars().count()) && !s.contains(char::is_control)
+);
+pub type CameraName = Camera;
+text!(
+    #[cfg_attr(feature = "schemars", schemars(extend("minLength" = 1, "maxLength" = 63)))]
+    Camera,
+    |s: &str| (1..=63).contains(&s.chars().count())
+);
 text!(Url, |s: &str| {
     let rest = s
         .strip_prefix("https://")
@@ -303,5 +321,20 @@ impl<'de> Deserialize<'de> for PictureBytes {
             .decode(encoded)
             .map_err(|_| D::Error::custom("invalid base64"))?;
         Self::try_from(bytes).map_err(D::Error::custom)
+    }
+}
+
+impl OperationId {
+    pub fn random() -> Result<Self, getrandom::Error> {
+        const RANDOM_BYTES: usize = 16;
+        let mut bytes = [0; RANDOM_BYTES];
+        getrandom::fill(&mut bytes)?;
+        Ok(Self(format!("{:032x}", u128::from_be_bytes(bytes))))
+    }
+}
+
+impl From<[u8; 16]> for Md5 {
+    fn from(bytes: [u8; 16]) -> Self {
+        Self(format!("{:032x}", u128::from_be_bytes(bytes)))
     }
 }

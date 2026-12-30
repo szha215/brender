@@ -12,6 +12,8 @@ use tokio::{
 mod control;
 #[path = "http/transfers.rs"]
 mod transfers;
+#[path = "http/workflow.rs"]
+mod workflow;
 
 type Test<T = ()> = Result<T, Box<dyn Error>>;
 

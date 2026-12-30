@@ -17,6 +17,9 @@ pub const MAX_COMMAND_OUTPUT_CHARS: usize = 65_536;
 pub const MAX_COMMAND_ERROR_CHARS: usize = 16_384;
 
 pub mod client;
+mod enums;
+pub mod redact;
+pub use enums::ParseWireError;
 pub mod host;
 pub mod runner;
 pub mod types;

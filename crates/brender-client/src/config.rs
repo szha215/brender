@@ -9,13 +9,13 @@ use brender_protocol::types::{KeyId, SecretString, Sha256};
 use reqwest::Url;
 use serde::Deserialize;
 
-use crate::{ClientError, Result};
+use crate::{ClientError, ConfigProblem, Result};
 
 #[derive(Clone)]
 pub struct ClientConfig {
     pub(crate) api_url: Url,
     pub(crate) api_key: SecretString,
-    pub default_pool: Option<String>,
+    pub default_target: Option<String>,
     pub targets: BTreeMap<String, Vec<String>>,
 }
 
@@ -29,7 +29,7 @@ impl fmt::Debug for ClientConfig {
 
 impl fmt::Display for ClientConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self, f)
+        f.write_str("client configuration [redacted]")
     }
 }
 
@@ -38,30 +38,33 @@ impl fmt::Display for ClientConfig {
 struct Settings {
     api_url: Option<String>,
     api_key: Option<String>,
-    default_pool: Option<String>,
+    api_key_file: Option<PathBuf>,
+    #[serde(alias = "default_pool")]
+    default_target: Option<String>,
     targets: BTreeMap<String, Vec<String>>,
 }
 
 impl ClientConfig {
-    pub fn new(url: &str, key: &str) -> Result<Self> {
-        let api_url = Url::parse(url).map_err(|_| ClientError::InvalidConfig)?;
-        require_safe(&api_url, true)?;
+    pub fn validate_url(url: &str) -> Result<Url> {
+        let api_url = Url::parse(url).map_err(|_| ConfigProblem::InvalidUrl)?;
+        require_safe(&api_url, &api_url)?;
         if api_url.path() != "/" || api_url.query().is_some() || api_url.fragment().is_some() {
-            return Err(ClientError::InvalidConfig);
+            return Err(ConfigProblem::InvalidUrl.into());
         }
-        let key = key.trim();
-        let (id, secret) = key
-            .strip_prefix("brender_")
-            .and_then(|s| s.split_once('_'))
-            .ok_or(ClientError::InvalidConfig)?;
-        KeyId::try_from(id).map_err(|_| ClientError::InvalidConfig)?;
-        Sha256::try_from(secret).map_err(|_| ClientError::InvalidConfig)?;
+        Ok(api_url)
+    }
+
+    pub fn new(url: &str, key: &str) -> Result<Self> {
         Ok(Self {
-            api_url,
-            api_key: SecretString::new(key.to_owned()),
-            default_pool: None,
+            api_url: Self::validate_url(url)?,
+            api_key: validated_key(key)?,
+            default_target: None,
             targets: BTreeMap::new(),
         })
+    }
+
+    pub fn default_path() -> Result<PathBuf> {
+        config_path(&|name| env::var(name).ok()).ok_or(ConfigProblem::MissingPath.into())
     }
 
     pub fn load() -> Result<Self> {
@@ -73,28 +76,50 @@ impl ClientConfig {
         let url = non_empty(&get, "BRENDER_API_URL")
             .or_else(|| non_empty(&get, "BRENDER_URL"))
             .or(settings.api_url)
-            .ok_or(ClientError::InvalidConfig)?;
-        let key = match non_empty(&get, "BRENDER_API_KEY") {
-            Some(key) => key,
-            None => match non_empty(&get, "BRENDER_API_KEY_FILE") {
-                Some(path) => read_key(&path).map_err(|_| ClientError::InvalidConfig)?,
-                None => settings.api_key.ok_or(ClientError::InvalidConfig)?,
-            },
+            .ok_or(ConfigProblem::MissingUrl)?;
+        let api_key = if let Some(key) = non_empty(&get, "BRENDER_API_KEY") {
+            validated_key(&key)?
+        } else if let Some(path) = non_empty(&get, "BRENDER_API_KEY_FILE")
+            .map(PathBuf::from)
+            .or(settings.api_key_file)
+        {
+            read_private_key(&path)?
+        } else {
+            validated_key(&settings.api_key.ok_or(ConfigProblem::MissingKey)?)?
         };
-        if settings.targets.iter().any(|(name, entries)| {
-            name.is_empty()
-                || name == "auto"
-                || entries.is_empty()
-                || entries.iter().any(String::is_empty)
-        }) {
-            return Err(ClientError::InvalidConfig);
+        if settings
+            .default_target
+            .as_ref()
+            .is_some_and(|v| v.trim().is_empty())
+            || settings.targets.iter().any(|(name, entries)| {
+                name.trim().is_empty()
+                    || name == "auto"
+                    || entries.is_empty()
+                    || entries
+                        .iter()
+                        .any(|v| v.trim().is_empty() || settings.targets.contains_key(v))
+            })
+        {
+            return Err(ConfigProblem::InvalidTarget.into());
         }
         Ok(Self {
             targets: settings.targets,
-            default_pool: settings.default_pool,
-            ..Self::new(&url, &key)?
+            default_target: settings.default_target,
+            api_url: Self::validate_url(&url)?,
+            api_key,
         })
     }
+}
+
+fn validated_key(key: &str) -> Result<SecretString> {
+    let key = key.trim();
+    let (id, secret) = key
+        .strip_prefix("brender_")
+        .and_then(|s| s.split_once('_'))
+        .ok_or(ConfigProblem::InvalidKey)?;
+    KeyId::try_from(id).map_err(|_| ConfigProblem::InvalidKey)?;
+    Sha256::try_from(secret).map_err(|_| ConfigProblem::InvalidKey)?;
+    Ok(SecretString::new(key.to_owned()))
 }
 
 fn non_empty(get: &impl Fn(&str) -> Option<String>, name: &str) -> Option<String> {
@@ -103,69 +128,109 @@ fn non_empty(get: &impl Fn(&str) -> Option<String>, name: &str) -> Option<String
         .filter(|value| !value.is_empty())
 }
 
+fn config_path(get: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    non_empty(get, "BRENDER_CONFIG")
+        .map(PathBuf::from)
+        .or_else(|| {
+            non_empty(get, "XDG_CONFIG_HOME")
+                .filter(|dir| Path::new(dir).is_absolute())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    non_empty(get, "HOME")
+                        .filter(|home| Path::new(home).is_absolute())
+                        .map(|home| PathBuf::from(home).join(".config"))
+                })
+                .map(|dir| dir.join("brender/brender.toml"))
+        })
+}
+
 fn read_settings(get: &impl Fn(&str) -> Option<String>) -> Result<Settings> {
-    let explicit = non_empty(get, "BRENDER_CONFIG");
-    let path = explicit.as_ref().map(PathBuf::from).or_else(|| {
-        non_empty(get, "XDG_CONFIG_HOME")
-            .filter(|dir| Path::new(dir).is_absolute())
-            .map(PathBuf::from)
-            .or_else(|| {
-                non_empty(get, "HOME")
-                    .filter(|home| Path::new(home).is_absolute())
-                    .map(|home| PathBuf::from(home).join(".config"))
-            })
-            .map(|dir| dir.join("brender/brender.toml"))
-    });
-    let mut file = match path.map(fs::File::open).transpose() {
-        Ok(Some(file)) => file,
-        Ok(None) => return Ok(Settings::default()),
-        Err(e) if explicit.is_none() && e.kind() == io::ErrorKind::NotFound => {
+    let Some(path) = config_path(get) else {
+        return Ok(Settings::default());
+    };
+    let mut file = match fs::File::open(&path) {
+        Ok(file) => file,
+        Err(e)
+            if non_empty(get, "BRENDER_CONFIG").is_none()
+                && e.kind() == io::ErrorKind::NotFound =>
+        {
             return Ok(Settings::default());
         }
-        Err(_) => return Err(ClientError::InvalidConfig),
+        Err(_) => return Err(ConfigProblem::ReadConfig.into()),
     };
     let mut text = String::new();
     file.read_to_string(&mut text)
-        .map_err(|_| ClientError::InvalidConfig)?;
-    let settings: Settings = toml::from_str(&text).map_err(|_| ClientError::InvalidConfig)?;
+        .map_err(|_| ConfigProblem::ReadConfig)?;
+    let mut settings: Settings = toml::from_str(&text).map_err(|_| ConfigProblem::InvalidToml)?;
     if settings.api_key.is_some() {
-        private_file(&file).map_err(|_| ClientError::InvalidConfig)?;
+        if settings.api_key_file.is_some() {
+            return Err(ConfigProblem::ConflictingKeySources.into());
+        }
+        if non_empty(get, "BRENDER_API_KEY").is_none()
+            && non_empty(get, "BRENDER_API_KEY_FILE").is_none()
+        {
+            private_file(&file)?;
+        }
+    }
+    if let (Some(dir), Some(key)) = (path.parent(), &mut settings.api_key_file) {
+        *key = dir.join(&*key);
     }
     Ok(settings)
 }
 
-fn private_file(file: &fs::File) -> io::Result<fs::Metadata> {
-    let metadata = file.metadata()?;
+fn private_file(file: &fs::File) -> Result<fs::Metadata> {
+    let metadata = file.metadata().map_err(|_| ConfigProblem::ReadKey)?;
     if !metadata.is_file() {
-        return Err(io::ErrorKind::InvalidData.into());
+        return Err(ConfigProblem::NotRegular.into());
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err(io::ErrorKind::PermissionDenied.into());
+        const MODE_MASK: u32 = 0o7777;
+        const PRIVATE: u32 = 0o600;
+        if metadata.permissions().mode() & MODE_MASK != PRIVATE {
+            return Err(ConfigProblem::KeyPermissions.into());
         }
     }
     Ok(metadata)
 }
 
-fn read_key(path: &str) -> io::Result<String> {
+pub fn read_private_key(path: &Path) -> Result<SecretString> {
     const MAX_KEY_BYTES: u64 = 256;
-    let file = fs::File::open(path)?;
+    if !fs::symlink_metadata(path)
+        .map_err(|_| ConfigProblem::ReadKey)?
+        .is_file()
+    {
+        return Err(ConfigProblem::NotRegular.into());
+    }
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        fs::File::from(open(path, flags, Mode::empty()).map_err(|_| ConfigProblem::ReadKey)?)
+    };
+    #[cfg(not(unix))]
+    let file = fs::File::open(path).map_err(|_| ConfigProblem::ReadKey)?;
     if private_file(&file)?.len() > MAX_KEY_BYTES {
-        return Err(io::ErrorKind::InvalidData.into());
+        return Err(ConfigProblem::InvalidKey.into());
     }
     let mut key = String::new();
-    file.take(MAX_KEY_BYTES + 1).read_to_string(&mut key)?;
-    Ok(key)
+    file.take(MAX_KEY_BYTES + 1)
+        .read_to_string(&mut key)
+        .map_err(|_| ConfigProblem::ReadKey)?;
+    if key.len() as u64 > MAX_KEY_BYTES {
+        return Err(ConfigProblem::InvalidKey.into());
+    }
+    validated_key(&key)
 }
 
-pub(crate) fn require_safe(url: &Url, local: bool) -> Result<()> {
+pub(crate) fn require_safe(url: &Url, origin: &Url) -> Result<()> {
     let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
     if !url.has_host()
         || !url.username().is_empty()
         || url.password().is_some()
-        || !(url.scheme() == "https" || (local && url.scheme() == "http" && loopback))
+        || !(url.scheme() == "https"
+            || (origin.scheme() == "http" && url.scheme() == "http" && loopback))
     {
         return Err(ClientError::InsecureUrl);
     }

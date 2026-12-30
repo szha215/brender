@@ -33,7 +33,7 @@ fi
 
 cargo --locked xtask check-no-comments
 cargo fmt --all -- --check
-cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --workspace --all-features
 reuse lint
 cargo deny check

@@ -20,7 +20,7 @@ use tokio::{
 use tokio_util::io::ReaderStream;
 
 use super::{BLOCK_BYTES, TransferRetry, hex, storage_error, while_progressing};
-use crate::{BrenderApi, ClientError, Result, api::Retry};
+use crate::{BrenderApi, ClientError, Result, api::RequestKind};
 
 const MAX_REFUSED_ADDRESSES: usize = 3;
 const BLEND_STARTS: &[&[u8]] = &[b"BLENDER", b"\x28\xb5\x2f\xfd", b"\x1f\x8b"];
@@ -69,7 +69,7 @@ fn verified(scene: SceneAnswer, expected: &SceneHash) -> Result<SceneAnswer> {
 impl BrenderApi {
     pub async fn scene(&self, hash: &SceneHash) -> Result<SceneAnswer> {
         let scene: SceneAnswer = self
-            .call(self.get(&format!("scenes/{hash}")), Retry::Idempotent)
+            .call(self.get(&format!("scenes/{hash}")), RequestKind::Idempotent)
             .await?;
         if scene.sha256 != *hash {
             return Err(ClientError::IntegrityMismatch);
@@ -84,7 +84,7 @@ impl BrenderApi {
         let mut refused = 0;
         loop {
             let scene: SceneAnswer = self
-                .call(self.post("scenes").json(&request), Retry::Idempotent)
+                .call(self.post("scenes").json(&request), RequestKind::Idempotent)
                 .await?;
             let Some(upload) = &scene.upload else {
                 return verified(scene, &request.sha256);
@@ -113,9 +113,12 @@ impl BrenderApi {
                 Err(error) => return Err(error),
             };
             let confirm = self.post(&format!("scenes/{}/confirm", request.sha256));
-            match self.call(confirm, Retry::Idempotent).await {
+            match self.call(confirm, RequestKind::Idempotent).await {
                 Err(ClientError::Refused(error)) if broken && error.code == "scene_missing" => {
-                    retries.wait(self.deadline).await?;
+                    if self.policy.retry == crate::Retry::Never {
+                        return Err(ClientError::Refused(error));
+                    }
+                    retries.wait(self.policy.idle_timeout).await?;
                 }
                 result => return verified(result?, &request.sha256),
             }
@@ -145,7 +148,7 @@ impl BrenderApi {
             .try_clone()
             .await?
             .take(u64::try_from(size).map_err(|_| ClientError::TooLarge)?);
-        while_progressing(self.deadline, async move |progress| {
+        while_progressing(self.policy.idle_timeout, move |progress| async move {
             let chunks = ReaderStream::with_capacity(reader, BLOCK_BYTES).inspect_ok(move |_| {
                 progress.send_replace(Instant::now());
             });

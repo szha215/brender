@@ -1,9 +1,9 @@
 use brender_protocol::client::PoolsAnswer;
 
-use crate::{BrenderApi, Result, api::Retry};
+use crate::{BrenderApi, Result, api::RequestKind};
 
 impl BrenderApi {
     pub async fn list_pools(&self) -> Result<PoolsAnswer> {
-        self.call(self.get("pools"), Retry::Idempotent).await
+        self.call(self.get("pools"), RequestKind::Idempotent).await
     }
 }

@@ -9,18 +9,24 @@ mod jobs;
 mod pools;
 mod sessions;
 mod target;
+pub mod workflow;
+pub use workflow::{
+    PictureDelivery, SettleMode, StopOutcome, WaitOutcome, command_ended, session_ended,
+};
 
-pub use api::BrenderApi;
-pub use config::ClientConfig;
-pub use doctor::{Check, DoctorMode, DoctorReport};
-pub use error::ClientError;
-pub use target::Placement;
+pub use api::{BrenderApi, CallPolicy, Retry};
+pub use brender_protocol::client::{Placed, Placement};
+pub use config::{ClientConfig, read_private_key};
+pub use doctor::{Check, DoctorMode, DoctorReport, NamedCheck};
+pub use error::{ClientError, ConfigProblem, ErrorClass};
+pub use files::Overwrite;
+pub use target::{PlacementDefault, ResolvedTarget, SkipReason, SkippedEntry};
 
 pub const DEFAULT_DOWNLOAD_CONCURRENCY: usize = 4;
 pub const DEADLINE: Duration = Duration::from_secs(120);
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-pub const MAX_WAIT_SECONDS: u64 = 25;
+pub const MAX_WAIT_SECONDS: u64 = brender_protocol::types::MAX_WAIT_SECONDS.cast_unsigned();
 const KEEP_ALIVE: Duration = Duration::from_secs(300);
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const MAX_PAUSE: Duration = Duration::from_secs(8);

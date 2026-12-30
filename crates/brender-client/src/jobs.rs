@@ -16,9 +16,12 @@ use serde::Deserialize;
 use tokio::{fs, sync::Semaphore, time::Instant};
 
 use crate::{
-    BrenderApi, ClientError, DEFAULT_DOWNLOAD_CONCURRENCY, Result,
-    api::{Retry, wait_query},
+    BrenderApi, ClientError, DEFAULT_DOWNLOAD_CONCURRENCY, Overwrite, Result, WaitOutcome,
+    api::{RequestKind, wait_query},
+    files::Renew,
 };
+
+const MANIFEST_VERSION: u64 = 1;
 
 #[derive(Deserialize)]
 struct Manifest {
@@ -47,8 +50,11 @@ impl BrenderApi {
         request
             .validate()
             .map_err(|_| ClientError::InvalidRequest)?;
-        self.call(self.keyed("jobs", key)?.json(request), Retry::Reconcile)
-            .await
+        self.call(
+            self.keyed("jobs", key)?.json(request),
+            RequestKind::Reconcile,
+        )
+        .await
     }
 
     pub async fn list_jobs(&self, limit: Option<Positive>, page: Option<&str>) -> Result<JobList> {
@@ -56,39 +62,52 @@ impl BrenderApi {
             self.get("jobs")
                 .query(&[("limit", limit)])
                 .query(&[("page", page)]),
-            Retry::Idempotent,
+            RequestKind::Idempotent,
         )
         .await
     }
 
     pub async fn job_status(&self, id: &JobId) -> Result<JobAnswer> {
-        self.call(self.get(&format!("jobs/{id}")), Retry::Idempotent)
+        self.call(self.get(&format!("jobs/{id}")), RequestKind::Idempotent)
             .await
     }
 
-    pub async fn wait_for_job(&self, id: &JobId, budget: Duration) -> Result<JobAnswer> {
+    pub async fn wait_for_job(
+        &self,
+        id: &JobId,
+        budget: Duration,
+    ) -> Result<WaitOutcome<JobAnswer>> {
         let start = Instant::now();
-        let mut cursor = None;
+        let mut latest: Option<JobAnswer> = None;
         loop {
             let remaining = budget.saturating_sub(start.elapsed());
-            let query = wait_query(remaining, cursor.as_deref());
+            let query = wait_query(remaining, latest.as_ref().map(|job| job.cursor.as_str()));
             let request = self.get(&format!("jobs/{id}")).query(&query);
-            let job: JobAnswer = self
-                .call_within(remaining, request, Retry::Idempotent)
-                .await?;
+            let job: JobAnswer = match self
+                .for_wait(remaining)
+                .call(request, RequestKind::Idempotent)
+                .await
+            {
+                Ok(answer) => answer,
+                Err(ClientError::DeadlineExceeded) => return WaitOutcome::expired(latest),
+                Err(error) => return Err(error),
+            };
             if job.job_id != *id {
                 return Err(ClientError::Json);
             }
             if job.state.ended() {
-                return Ok(job);
+                return Ok(WaitOutcome::Finished(job));
             }
-            cursor = Some(job.cursor);
+            latest = Some(job);
         }
     }
 
     pub async fn cancel_job(&self, id: &JobId) -> Result<JobAnswer> {
-        self.call(self.post(&format!("jobs/{id}/cancel")), Retry::Idempotent)
-            .await
+        self.call(
+            self.post(&format!("jobs/{id}/cancel")),
+            RequestKind::Reconcile,
+        )
+        .await
     }
 
     pub async fn retry_job(
@@ -102,7 +121,7 @@ impl BrenderApi {
             request
                 .validate()
                 .map_err(|_| ClientError::InvalidRequest)?;
-            if request.auto
+            if request.auto == Some(true)
                 || request.pool.is_some()
                 || request.provider.is_some()
                 || request.region.is_some()
@@ -111,7 +130,7 @@ impl BrenderApi {
                 post = post.json(request);
             }
         }
-        self.call(post, Retry::Reconcile).await
+        self.call(post, RequestKind::Reconcile).await
     }
 
     pub async fn list_frames(
@@ -124,10 +143,10 @@ impl BrenderApi {
             .get(&format!("jobs/{id}/frames"))
             .query(&[("after", after)])
             .query(&[("limit", limit)]);
-        self.call(request, Retry::Idempotent).await
+        self.call(request, RequestKind::Idempotent).await
     }
 
-    async fn renew_frame(&self, id: &JobId, number: FrameNumber) -> Result<Download> {
+    pub(crate) async fn renew_frame(&self, id: &JobId, number: FrameNumber) -> Result<Download> {
         let after = FrameNumber::try_from(i64::from(number) - 1).ok();
         let limit = Positive::try_from(1).map_err(|_| ClientError::InvalidRequest)?;
         let page = self.list_frames(id, after, Some(limit)).await?;
@@ -139,25 +158,35 @@ impl BrenderApi {
             .ok_or(ClientError::NotFound)
     }
 
+    pub(crate) async fn sign_manifest(&self, id: &JobId) -> Result<Download> {
+        self.call(
+            self.get(&format!("jobs/{id}/manifest")),
+            RequestKind::Idempotent,
+        )
+        .await
+    }
+
     async fn manifest(
         &self,
         job: &JobAnswer,
         folder: &Path,
-        overwrite: bool,
+        overwrite: Overwrite,
     ) -> Result<BTreeMap<FrameNumber, StoredFile>> {
         let id = &job.job_id;
         if job.files_until.is_none() {
             return Err(ClientError::NotFound);
         }
         let path = folder.join(format!("manifest-{id}.json"));
-        let sign = async || {
-            self.call(self.get(&format!("jobs/{id}/manifest")), Retry::Idempotent)
-                .await
-        };
-        self.fetch(&sign().await?, &path, overwrite, sign).await?;
+        self.fetch(
+            &self.sign_manifest(id).await?,
+            &path,
+            overwrite,
+            Renew::Manifest(id),
+        )
+        .await?;
         let manifest: Manifest =
             serde_json::from_slice(&fs::read(path).await?).map_err(|_| ClientError::Json)?;
-        if manifest.version != 1
+        if manifest.version != MANIFEST_VERSION
             || manifest.job_id != *id
             || manifest.scene_sha256 != job.scene_sha256
             || manifest.outcome != job.state
@@ -183,7 +212,7 @@ impl BrenderApi {
         &self,
         id: &JobId,
         folder: &Path,
-        overwrite: bool,
+        overwrite: Overwrite,
     ) -> Result<Vec<PathBuf>> {
         let job = self.job_status(id).await?;
         if job.job_id != *id {
@@ -224,10 +253,8 @@ impl BrenderApi {
                         .acquire()
                         .await
                         .map_err(|_| ClientError::Unavailable)?;
-                    self.fetch(download, &path, overwrite, async || {
-                        self.renew_frame(id, number).await
-                    })
-                    .await?;
+                    self.fetch(download, &path, overwrite, Renew::Frame(id, number))
+                        .await?;
                     Ok::<_, ClientError>(path)
                 });
             }

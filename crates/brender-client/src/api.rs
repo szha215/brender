@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use brender_protocol::{client::HealthAnswer, types::SecretUrl, wire::ErrorAnswer};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url, redirect, retry};
@@ -6,22 +6,46 @@ use serde::de::DeserializeOwned;
 use tokio::time::{sleep, timeout};
 
 use crate::{
-    ANSWER_TIMEOUT, ClientConfig, ClientError, DEADLINE, FIRST_PAUSE, KEEP_ALIVE, MAX_PAUSE,
-    MAX_WAIT_SECONDS, Result, config::require_safe,
+    ANSWER_TIMEOUT, ClientConfig, ClientError, ConfigProblem, DEADLINE, FIRST_PAUSE, KEEP_ALIVE,
+    MAX_PAUSE, MAX_WAIT_SECONDS, Result, config::require_safe,
 };
+
+const MAX_KEY_LENGTH: usize = 128;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Retry {
+    Automatic,
+    Never,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CallPolicy {
+    pub deadline: Option<Duration>,
+    pub idle_timeout: Duration,
+    pub retry: Retry,
+}
+
+impl Default for CallPolicy {
+    fn default() -> Self {
+        Self {
+            deadline: Some(DEADLINE),
+            idle_timeout: ANSWER_TIMEOUT,
+            retry: Retry::Automatic,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct BrenderApi {
     client: Client,
-    config: ClientConfig,
-    pub(crate) deadline: Duration,
+    pub(crate) config: Arc<ClientConfig>,
+    pub(crate) policy: CallPolicy,
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Retry {
+pub(crate) enum RequestKind {
     Idempotent,
     Reconcile,
-    Never,
 }
 
 impl BrenderApi {
@@ -29,12 +53,12 @@ impl BrenderApi {
         let mut roots = rustls::RootCertStore::empty();
         roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
         if roots.is_empty() && config.api_url.scheme() == "https" {
-            return Err(ClientError::InvalidConfig);
+            return Err(ConfigProblem::Tls.into());
         }
         let provider = rustls::crypto::aws_lc_rs::default_provider();
         let tls = rustls::ClientConfig::builder_with_provider(provider.into())
             .with_safe_default_protocol_versions()
-            .map_err(|_| ClientError::InvalidConfig)?
+            .map_err(|_| ConfigProblem::Tls)?
             .with_root_certificates(roots)
             .with_no_client_auth();
         let client = Client::builder()
@@ -51,23 +75,37 @@ impl BrenderApi {
             .build()?;
         Ok(Self {
             client,
-            config,
-            deadline: DEADLINE,
+            config: Arc::new(config),
+            policy: CallPolicy::default(),
         })
     }
 
     #[must_use]
-    pub fn with_deadline(mut self, budget: Duration) -> Self {
-        self.deadline = budget;
-        self
+    pub fn with_policy(&self, mut policy: CallPolicy) -> Self {
+        if policy.deadline.is_none() {
+            policy.retry = Retry::Never;
+        }
+        Self {
+            policy,
+            ..self.clone()
+        }
+    }
+
+    #[must_use]
+    pub fn with_deadline(&self, budget: Duration) -> Self {
+        self.with_policy(CallPolicy {
+            deadline: Some(budget),
+            idle_timeout: budget,
+            ..self.policy
+        })
     }
 
     pub async fn health(&self) -> Result<HealthAnswer> {
-        self.call(self.health_request(), Retry::Idempotent).await
-    }
-
-    pub(crate) fn health_request(&self) -> RequestBuilder {
-        self.client.get(self.endpoint("health"))
+        self.call(
+            self.client.get(self.endpoint("health")),
+            RequestKind::Idempotent,
+        )
+        .await
     }
 
     fn endpoint(&self, path: &str) -> Url {
@@ -89,7 +127,8 @@ impl BrenderApi {
     }
 
     pub(crate) fn keyed(&self, path: &str, key: &str) -> Result<RequestBuilder> {
-        if !(1..=128).contains(&key.len()) || !key.bytes().all(|b| b.is_ascii_graphic()) {
+        if !(1..=MAX_KEY_LENGTH).contains(&key.len()) || !key.bytes().all(|b| b.is_ascii_graphic())
+        {
             return Err(ClientError::InvalidRequest);
         }
         Ok(self.post(path).header("Idempotency-Key", key))
@@ -97,49 +136,76 @@ impl BrenderApi {
 
     pub(crate) fn storage(&self, method: Method, address: &SecretUrl) -> Result<RequestBuilder> {
         let url = Url::parse(address.expose().as_ref()).map_err(|_| ClientError::InsecureUrl)?;
-        require_safe(&url, self.config.api_url.scheme() == "http")?;
+        require_safe(&url, &self.config.api_url)?;
         Ok(self.client.request(method, url))
     }
 
     pub(crate) async fn send(&self, request: RequestBuilder) -> Result<Response> {
         let request = request.build().map_err(|_| ClientError::InvalidRequest)?;
-        require_safe(request.url(), self.config.api_url.scheme() == "http")?;
+        require_safe(request.url(), &self.config.api_url)?;
         Ok(self.client.execute(request).await?)
+    }
+
+    pub(crate) fn for_wait(&self, budget: Duration) -> Self {
+        self.with_policy(CallPolicy {
+            deadline: Some(budget),
+            idle_timeout: ANSWER_TIMEOUT,
+            ..self.policy
+        })
     }
 
     pub(crate) async fn call<T: DeserializeOwned>(
         &self,
         request: RequestBuilder,
-        policy: Retry,
+        kind: RequestKind,
     ) -> Result<T> {
-        self.call_within(self.deadline, request, policy).await
-    }
-
-    pub(crate) async fn call_within<T: DeserializeOwned>(
-        &self,
-        budget: Duration,
-        request: RequestBuilder,
-        policy: Retry,
-    ) -> Result<T> {
-        bounded(budget, async {
+        let budget = self.policy.deadline;
+        let mut retry_error = None;
+        let operation = async {
+            let mut had_transient = false;
             let mut pause = FIRST_PAUSE;
-            let mut had_failure = false;
             loop {
                 let attempt = request.try_clone().ok_or(ClientError::InvalidRequest)?;
-                let result = self.answer(attempt.timeout(ANSWER_TIMEOUT)).await;
+                let attempt = if budget.is_none_or(|limit| limit > self.policy.idle_timeout) {
+                    attempt.timeout(self.policy.idle_timeout)
+                } else {
+                    attempt
+                };
+                let result = self.answer(attempt).await;
                 match result {
-                    Err(ClientError::Unavailable | ClientError::Http) if policy != Retry::Never => {
-                        had_failure = true;
+                    Err(error @ (ClientError::Unavailable | ClientError::Http))
+                        if self.policy.retry == Retry::Automatic =>
+                    {
+                        had_transient = true;
+                        retry_error = Some(error);
                         backoff(&mut pause).await;
+                        retry_error = None;
                     }
-                    Err(_) if policy == Retry::Reconcile && had_failure => {
+                    Err(_) if kind == RequestKind::Reconcile && had_transient => {
                         return Err(ClientError::OutcomeUnknown);
                     }
                     _ => return result,
                 }
             }
-        })
-        .await
+        };
+        let result = match budget {
+            Some(limit) => bounded(limit, operation).await,
+            None => operation.await,
+        };
+        match result {
+            Err(
+                ClientError::Http
+                | ClientError::Json
+                | ClientError::DeadlineExceeded
+                | ClientError::Unavailable,
+            ) if kind == RequestKind::Reconcile && budget != Some(Duration::ZERO) => {
+                Err(ClientError::OutcomeUnknown)
+            }
+            Err(ClientError::DeadlineExceeded) => {
+                Err(retry_error.unwrap_or(ClientError::DeadlineExceeded))
+            }
+            other => other,
+        }
     }
 
     async fn answer<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T> {
@@ -193,11 +259,15 @@ pub(crate) async fn backoff(pause: &mut Duration) {
     *pause = (*pause * 2).min(MAX_PAUSE);
 }
 
-pub(crate) fn wait_query(remaining: Duration, cursor: Option<&str>) -> Vec<(&'static str, String)> {
+pub(crate) fn wait_seconds(remaining: Duration) -> u64 {
     let seconds = remaining
         .as_secs()
         .saturating_add(u64::from(remaining.subsec_nanos() > 0));
-    let mut query = vec![("wait_seconds", seconds.min(MAX_WAIT_SECONDS).to_string())];
+    seconds.min(MAX_WAIT_SECONDS)
+}
+
+pub(crate) fn wait_query(remaining: Duration, cursor: Option<&str>) -> Vec<(&'static str, String)> {
+    let mut query = vec![("wait_seconds", wait_seconds(remaining).to_string())];
     if let Some(cursor) = cursor {
         query.push(("cursor", cursor.to_owned()));
     }

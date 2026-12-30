@@ -1,6 +1,10 @@
 use std::{io, path::Path, time::Duration};
 
-use brender_protocol::wire::Download;
+use brender_protocol::{
+    client::{SceneAnswer, SceneState},
+    types::{FrameNumber, JobId, Sha256},
+    wire::Download,
+};
 use md5::{Digest, Md5};
 use reqwest::{Method, Response, StatusCode, header};
 use tempfile::{NamedTempFile, TempPath};
@@ -19,6 +23,72 @@ use crate::{
 
 mod upload;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Overwrite {
+    Refuse,
+    Replace,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Renew<'a> {
+    Same,
+    Frame(&'a JobId, FrameNumber),
+    Manifest(&'a JobId),
+    Scene(&'a Sha256),
+}
+
+impl<'a> Renew<'a> {
+    fn scene_hash(self) -> Option<&'a Sha256> {
+        match self {
+            Self::Scene(hash) => Some(hash),
+            _ => None,
+        }
+    }
+
+    async fn refresh(self, api: &BrenderApi, original: &Download) -> Result<Download> {
+        match self {
+            Self::Same => Ok(original.clone()),
+            Self::Frame(id, number) => api.renew_frame(id, number).await,
+            Self::Manifest(id) => api.sign_manifest(id).await,
+            Self::Scene(hash) => scene_download(&api.scene(hash).await?).cloned(),
+        }
+    }
+}
+
+fn scene_download(scene: &SceneAnswer) -> Result<&Download> {
+    if !matches!(scene.state, SceneState::Ready | SceneState::Marked) || scene.upload.is_some() {
+        return Err(ClientError::NotFound);
+    }
+    scene.download.as_ref().ok_or(ClientError::NotFound)
+}
+
+struct Checksums {
+    md5: Md5,
+    sha256: Option<sha2::Sha256>,
+}
+
+impl Checksums {
+    fn new(hash: Option<&Sha256>) -> Self {
+        Self {
+            md5: Md5::new(),
+            sha256: hash.map(|_| sha2::Sha256::new()),
+        }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        self.md5.update(bytes);
+        if let Some(sha) = &mut self.sha256 {
+            sha.update(bytes);
+        }
+    }
+
+    fn matches(self, download: &Download, hash: Option<&Sha256>) -> bool {
+        let digest: [u8; 16] = self.md5.finalize().into();
+        download.md5 == digest.into()
+            && self.sha256.map(|sha| hex(&sha.finalize())).as_deref() == hash.map(AsRef::as_ref)
+    }
+}
+
 const NO_ADDRESS: &str = "https://address-left-out.invalid/";
 const BLOCK_BYTES: usize = 1 << 20;
 
@@ -31,9 +101,9 @@ fn hex(bytes: &[u8]) -> String {
     text
 }
 
-async fn while_progressing<T>(
+async fn while_progressing<T, F: Future<Output = Result<T>>>(
     idle: Duration,
-    transfer: impl AsyncFnOnce(watch::Sender<Instant>) -> Result<T>,
+    transfer: impl FnOnce(watch::Sender<Instant>) -> F,
 ) -> Result<T> {
     let progress = watch::Sender::new(Instant::now());
     let mut operation = std::pin::pin!(transfer(progress.clone()));
@@ -71,29 +141,49 @@ impl TransferRetry {
     }
 }
 
+struct PendingPath {
+    path: Option<TempPath>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl Drop for PendingPath {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            self.runtime.spawn_blocking(move || drop(path));
+        }
+    }
+}
+
 struct PartialFile {
     file: File,
-    path: TempPath,
     size: u64,
-    md5: Md5,
+    checksums: Checksums,
 }
 
 impl PartialFile {
-    async fn create(target: &Path) -> Result<Self> {
+    async fn create(target: &Path, hash: Option<&Sha256>) -> Result<(Self, PendingPath)> {
         let folder = target
             .parent()
             .ok_or(ClientError::InvalidRequest)?
             .to_owned();
-        let (file, path) = spawn_blocking(move || NamedTempFile::new_in(folder))
-            .await
-            .map_err(io::Error::other)??
-            .into_parts();
-        Ok(Self {
-            file: File::from_std(file),
-            path,
-            size: 0,
-            md5: Md5::new(),
+        let (file, pending) = spawn_blocking(move || {
+            let (file, path) = NamedTempFile::new_in(folder)?.into_parts();
+            let pending = PendingPath {
+                path: Some(path),
+                runtime: tokio::runtime::Handle::current(),
+            };
+            io::Result::Ok((file, pending))
         })
+        .await
+        .map_err(io::Error::other)??;
+        Ok((
+            Self {
+                file: File::from_std(file),
+                size: 0,
+                checksums: Checksums::new(hash),
+            },
+            pending,
+        ))
     }
 
     async fn receive(
@@ -115,7 +205,10 @@ impl PartialFile {
             self.file.rewind().await?;
             self.file.set_len(0).await?;
             self.size = 0;
-            self.md5.reset();
+            self.checksums.md5.reset();
+            if let Some(sha) = &mut self.checksums.sha256 {
+                sha.reset();
+            }
         }
         if response
             .content_length()
@@ -129,7 +222,7 @@ impl PartialFile {
                 return Err(ClientError::TooLarge);
             }
             self.file.write_all(&chunk).await?;
-            self.md5.update(&chunk);
+            self.checksums.update(&chunk);
             self.size += len;
             if len > 0 {
                 progress.send_replace(Instant::now());
@@ -141,41 +234,55 @@ impl PartialFile {
         Ok(())
     }
 
-    async fn publish(mut self, target: &Path, download: &Download, overwrite: bool) -> Result<()> {
-        if hex(&self.md5.finalize()) != download.md5.as_ref() {
+    async fn publish(
+        mut self,
+        pending: &mut PendingPath,
+        target: &Path,
+        download: &Download,
+        overwrite: Overwrite,
+        hash: Option<&Sha256>,
+    ) -> Result<()> {
+        if !self.checksums.matches(download, hash) {
             return Err(ClientError::IntegrityMismatch);
         }
         self.file.flush().await?;
         self.file.sync_all().await?;
         drop(self.file);
-        if overwrite && complete(target, download, true).await? {
+        if overwrite == Overwrite::Replace && complete(target, download, overwrite, hash).await? {
             return Ok(());
         }
         let destination = target.to_owned();
+        let path = pending.path.take().ok_or(ClientError::InvalidRequest)?;
         let result = spawn_blocking(move || {
-            if overwrite {
-                self.path.persist(destination)
+            if overwrite == Overwrite::Replace {
+                path.persist(destination)
             } else {
-                self.path.persist_noclobber(destination)
+                path.persist_noclobber(destination)
             }
+            .map_err(|error| error.error)
         })
         .await
         .map_err(io::Error::other)?;
         match result {
             Ok(()) => Ok(()),
-            Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {
-                if complete(target, download, false).await? {
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                if complete(target, download, Overwrite::Refuse, hash).await? {
                     Ok(())
                 } else {
                     Err(ClientError::DestinationExists)
                 }
             }
-            Err(err) => Err(err.error.into()),
+            Err(err) => Err(err.into()),
         }
     }
 }
 
-async fn complete(target: &Path, download: &Download, overwrite: bool) -> Result<bool> {
+async fn complete(
+    target: &Path,
+    download: &Download,
+    overwrite: Overwrite,
+    hash: Option<&Sha256>,
+) -> Result<bool> {
     let metadata = match fs::symlink_metadata(target).await {
         Ok(metadata) => metadata,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -186,20 +293,20 @@ async fn complete(target: &Path, download: &Download, overwrite: bool) -> Result
     }
     if metadata.len() == size(download)? {
         let mut file = File::open(target).await?;
-        let mut md5 = Md5::new();
+        let mut checksums = Checksums::new(hash);
         let mut block = vec![0; BLOCK_BYTES];
         loop {
             let n = file.read(&mut block).await?;
             if n == 0 {
                 break;
             }
-            md5.update(block.get(..n).ok_or(ClientError::IntegrityMismatch)?);
+            checksums.update(block.get(..n).ok_or(ClientError::IntegrityMismatch)?);
         }
-        if hex(&md5.finalize()) == download.md5.as_ref() {
+        if checksums.matches(download, hash) {
             return Ok(true);
         }
     }
-    if !overwrite {
+    if overwrite == Overwrite::Refuse {
         return Err(ClientError::DestinationExists);
     }
     Ok(false)
@@ -210,38 +317,75 @@ fn size(download: &Download) -> Result<u64> {
 }
 
 impl BrenderApi {
+    pub async fn download_scene(
+        &self,
+        hash: &Sha256,
+        dest: &Path,
+        overwrite: Overwrite,
+    ) -> Result<SceneAnswer> {
+        let scene = self.scene(hash).await?;
+        let download = scene_download(&scene)?;
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+        self.fetch(download, dest, overwrite, Renew::Scene(hash))
+            .await?;
+        Ok(scene)
+    }
+
     pub async fn download(
         &self,
         download: &Download,
         target: &Path,
-        overwrite: bool,
+        overwrite: Overwrite,
     ) -> Result<()> {
-        self.fetch(download, target, overwrite, async || Ok(download.clone()))
-            .await
+        self.fetch(download, target, overwrite, Renew::Same).await
     }
 
     pub(crate) async fn fetch(
         &self,
         download: &Download,
         target: &Path,
-        overwrite: bool,
-        renew: impl AsyncFn() -> Result<Download>,
+        overwrite: Overwrite,
+        renew: Renew<'_>,
     ) -> Result<()> {
-        if complete(target, download, overwrite).await? {
+        let hash = renew.scene_hash();
+        if complete(target, download, overwrite, hash).await? {
             return Ok(());
         }
-        let mut part = PartialFile::create(target).await?;
+        let (mut part, mut pending) = PartialFile::create(target, hash).await?;
+        let result = async {
+            self.transfer(download, &mut part, renew).await?;
+            part.publish(&mut pending, target, download, overwrite, hash)
+                .await
+        }
+        .await;
+        if let Some(path) = pending.path.take() {
+            let cleanup = spawn_blocking(move || path.close()).await;
+            if result.is_ok() {
+                cleanup.map_err(io::Error::other)??;
+            }
+        }
+        result
+    }
+
+    async fn transfer(
+        &self,
+        download: &Download,
+        part: &mut PartialFile,
+        renew: Renew<'_>,
+    ) -> Result<()> {
         let mut current = download.clone();
         let mut retries = TransferRetry::new();
         let mut furthest = 0;
         let mut refused = false;
         loop {
-            let result = while_progressing(self.deadline, async |progress| {
-                self.receive(&current, &mut part, &progress).await
+            let result = while_progressing(self.policy.idle_timeout, |progress| {
+                self.receive(&current, part, progress)
             })
             .await;
             match result {
-                Ok(()) => return part.publish(target, download, overwrite).await,
+                Ok(()) => return Ok(()),
                 Err(ClientError::Http | ClientError::Unavailable) => refused = false,
                 Err(
                     ClientError::Forbidden
@@ -251,12 +395,15 @@ impl BrenderApi {
                 ) if !refused => refused = true,
                 Err(error) => return Err(error),
             }
+            if self.policy.retry == crate::Retry::Never {
+                return result;
+            }
             if part.size > furthest {
                 furthest = part.size;
                 retries = TransferRetry::new();
             }
-            retries.wait(self.deadline).await?;
-            current = renew().await?;
+            retries.wait(self.policy.idle_timeout).await?;
+            current = renew.refresh(self, download).await?;
             if current.md5 != download.md5 || current.size != download.size {
                 return Err(ClientError::IntegrityMismatch);
             }
@@ -267,7 +414,7 @@ impl BrenderApi {
         &self,
         download: &Download,
         part: &mut PartialFile,
-        progress: &watch::Sender<Instant>,
+        progress: watch::Sender<Instant>,
     ) -> Result<()> {
         if download.url.expose().as_ref() == NO_ADDRESS {
             return Err(ClientError::NotFound);
@@ -282,7 +429,7 @@ impl BrenderApi {
         if !response.status().is_success() {
             return Err(storage_error(response.status()));
         }
-        part.receive(response, size(download)?, progress).await
+        part.receive(response, size(download)?, &progress).await
     }
 }
 

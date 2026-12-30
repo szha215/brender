@@ -22,8 +22,11 @@ tokio = { version = "1", features = ["fs", "io-util", "time", "sync"] }
 tokio-util = { version = "0.7", features = ["io"] }
 toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt", "net"] }
+tokio = { version = "1", features = ["macros", "rt", "net", "test-util"] }
 
 [lints]
 workspace = true

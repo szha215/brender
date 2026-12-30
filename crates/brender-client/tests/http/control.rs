@@ -1,8 +1,21 @@
 use std::{fs, time::Duration};
 
-use brender_client::{BrenderApi, Check, ClientConfig, ClientError, DoctorMode};
+use brender_client::{
+    BrenderApi, Check, ClientConfig, ClientError, ConfigProblem, DoctorMode, DoctorReport,
+    PictureDelivery, WaitOutcome,
+};
 use brender_protocol::client::{CommandState, JobRequest, JobState};
 use serde_json::{Value, json};
+
+fn status(report: &DoctorReport, id: &str) -> Test<Check> {
+    Ok(report
+        .checks
+        .iter()
+        .find(|check| check.id == id)
+        .ok_or("missing check")?
+        .status
+        .clone())
+}
 
 use super::{HASH, JOB, SESSION, Server, TIME, Test, job, key};
 
@@ -12,6 +25,11 @@ async fn environment_overrides_toml_and_diagnostics_never_echo_credentials() -> 
     let config_file = tempfile::NamedTempFile::new()?;
     let file = config_file.path();
     fs::write(file, "api_url = 'http://example.com'\napi_key = 'wrong'")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(file, fs::Permissions::from_mode(0o644))?;
+    }
     let config = ClientConfig::from_environment(|name| match name {
         "BRENDER_CONFIG" => Some(file.display().to_string()),
         "BRENDER_API_KEY" => Some(key()),
@@ -21,8 +39,8 @@ async fn environment_overrides_toml_and_diagnostics_never_echo_credentials() -> 
     assert!(!format!("{config:?}{config}").contains(&key()));
     let api = BrenderApi::new(config)?;
     let offline = api.doctor(DoctorMode::Offline).await;
-    assert_eq!(offline.server_health, Check::Skipped);
-    assert_eq!(offline.server_pools, Check::Skipped);
+    assert_eq!(status(&offline, "health")?, Check::Skipped);
+    assert_eq!(status(&offline, "pools")?, Check::Skipped);
     let serve = async {
         server
             .accept("GET /v1/health")
@@ -42,15 +60,15 @@ async fn environment_overrides_toml_and_diagnostics_never_echo_credentials() -> 
     };
     let (report, wire_result) = tokio::join!(api.doctor(DoctorMode::Online), serve);
     wire_result?;
-    assert_eq!(report.server_pools, Check::Unauthorized);
+    assert_eq!(status(&report, "pools")?, Check::Unauthorized);
     assert!(
-        matches!(report.server_health, Check::Health { ref worker_protocols } if worker_protocols == &[4.try_into()?])
+        matches!(status(&report,"health")?, Check::Health { ref worker_protocols } if worker_protocols == &[4.try_into()?])
     );
     assert!(!format!("{report:?}{}", serde_json::to_string(&report)?).contains(&key()));
     drop(server);
     let failed = api.doctor(DoctorMode::Online).await;
-    assert_eq!(failed.server_health, Check::Unreachable);
-    assert_eq!(failed.server_pools, Check::Skipped);
+    assert_eq!(status(&failed, "health")?, Check::Unreachable);
+    assert_eq!(status(&failed, "pools")?, Check::Skipped);
     Ok(())
 }
 
@@ -73,7 +91,7 @@ async fn health_precedes_authenticated_pool_probe_and_reports_paused_capacity() 
     let (report, wire_result) = tokio::join!(api.doctor(DoctorMode::Online), serve);
     wire_result?;
     assert_eq!(
-        report.server_pools,
+        status(&report, "pools")?,
         Check::Pools {
             configured: 0,
             ready: 0,
@@ -170,7 +188,7 @@ async fn job_retries_preserve_key_and_body_then_watch_with_encoded_cursor() -> T
     };
     let (answer, wire_result) = tokio::join!(run, serve);
     wire_result?;
-    assert_eq!(answer?.state, JobState::Succeeded);
+    assert!(matches!(answer?, WaitOutcome::Finished(job) if job.state == JobState::Succeeded));
     Ok(())
 }
 
@@ -195,7 +213,7 @@ async fn save_uses_generation_and_command_identity_then_polls_inline() -> Test {
         exchange.answer(201, answer("pending")).await?;
         server
             .accept(&format!(
-                "GET {route}/checkpoint?wait_seconds=25&pictures=inline"
+                "GET {route}/checkpoint?wait_seconds=25&cursor=next&pictures=inline"
             ))
             .await?
             .answer(200, answer("done"))
@@ -206,12 +224,19 @@ async fn save_uses_generation_and_command_identity_then_polls_inline() -> Test {
     let generation = 3.try_into()?;
     let run = async {
         let saved = api.save_session(&id, command, generation).await?;
-        api.wait_for_command(&id, &saved.command_id, Duration::from_secs(30))
-            .await
+        api.wait_for_command_until(
+            &id,
+            &saved,
+            Duration::from_secs(30),
+            PictureDelivery::Inline,
+        )
+        .await
     };
     let (answer, wire_result) = tokio::join!(run, serve);
     wire_result?;
-    assert_eq!(answer?.state, CommandState::Done);
+    assert!(
+        matches!(answer?, WaitOutcome::Finished(command) if command.state == CommandState::Done)
+    );
     Ok(())
 }
 
@@ -265,19 +290,19 @@ async fn doctor_distinguishes_service_outage_from_missing_pool_permission() -> T
     };
     let probe = async {
         let down = api.doctor(DoctorMode::Online).await;
-        assert_eq!(down.server_health, Check::Unavailable);
-        assert_eq!(down.server_pools, Check::Skipped);
-        api.doctor(DoctorMode::Online).await
+        assert_eq!(status(&down, "health")?, Check::Unavailable);
+        assert_eq!(status(&down, "pools")?, Check::Skipped);
+        Test::Ok(api.doctor(DoctorMode::Online).await)
     };
     let (report, wire_result) = tokio::join!(probe, serve);
     wire_result?;
-    assert_eq!(report.server_pools, Check::Forbidden);
+    assert_eq!(status(&report?, "pools")?, Check::Forbidden);
     Ok(())
 }
 
 #[cfg(unix)]
 #[test]
-fn both_key_sources_require_private_file_modes_even_when_toml_key_is_overridden() -> Test {
+fn only_selected_key_sources_require_private_file_modes() -> Test {
     use std::os::unix::fs::PermissionsExt;
     let folder = tempfile::tempdir()?;
     let file = folder.path().join("client");
@@ -287,18 +312,22 @@ fn both_key_sources_require_private_file_modes_even_when_toml_key_is_overridden(
     ] {
         fs::write(&file, contents)?;
         fs::set_permissions(&file, fs::Permissions::from_mode(0o644))?;
-        let load = |override_key| {
+        let load = |override_key: Option<String>| {
             ClientConfig::from_environment(|name| match name {
                 "BRENDER_URL" => Some("https://example.com".to_owned()),
-                "BRENDER_API_KEY" if override_key => Some(key()),
+                "BRENDER_API_KEY" => override_key.clone(),
                 _ if name == var => Some(file.display().to_string()),
                 _ => None,
             })
         };
-        assert!(matches!(load(false), Err(ClientError::InvalidConfig)));
-        if var == "BRENDER_CONFIG" {
-            assert!(matches!(load(true), Err(ClientError::InvalidConfig)));
-        }
+        assert!(matches!(
+            load(None),
+            Err(ClientError::InvalidConfig(ConfigProblem::KeyPermissions))
+        ));
+        assert!(matches!(
+            load(Some("bad".into())),
+            Err(ClientError::InvalidConfig(ConfigProblem::InvalidKey))
+        ));
     }
     Ok(())
 }
@@ -352,7 +381,7 @@ async fn long_polls_use_the_callers_budget_even_when_normal_requests_have_a_shor
     let api = server.api()?.with_deadline(Duration::from_millis(50));
     let id = JOB.parse()?;
     let session = SESSION.parse()?;
-    let command = "run".parse()?;
+    let command: brender_protocol::types::OperationId = "run".parse()?;
     let budget = Duration::from_secs(30);
     let serve = async {
         let request = server
@@ -362,7 +391,7 @@ async fn long_polls_use_the_callers_budget_even_when_normal_requests_have_a_shor
         request.answer(200, job("succeeded")).await
     };
     let (result, wire_result) = tokio::join!(api.wait_for_job(&id, budget), serve);
-    assert_eq!(result?.state, JobState::Succeeded);
+    assert!(matches!(result?, WaitOutcome::Finished(job) if job.state == JobState::Succeeded));
     wire_result?;
     let serve = async {
         let request = server
@@ -379,9 +408,175 @@ async fn long_polls_use_the_callers_budget_even_when_normal_requests_have_a_shor
             )
             .await
     };
-    let (result, wire_result) =
-        tokio::join!(api.wait_for_command(&session, &command, budget), serve);
-    assert_eq!(result?.state, CommandState::Done);
+    let (result, wire_result) = tokio::join!(
+        api.wait_for_command_until(&session, &command, budget, PictureDelivery::Inline),
+        serve
+    );
+    assert!(
+        matches!(result?, WaitOutcome::Finished(command) if command.state == CommandState::Done)
+    );
     wire_result?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn doctor_reports_auth_and_every_target_using_one_pool_snapshot() -> Test {
+    let server = Server::start().await?;
+    let mut config = ClientConfig::new(&server.url, &key())?;
+    config.default_target = Some("draw".into());
+    config
+        .targets
+        .insert("draw".into(), vec!["first".into(), "gcp/l4".into()]);
+    config
+        .targets
+        .insert("broken".into(), vec!["missing".into()]);
+    config.targets.insert("down".into(), vec!["first".into()]);
+    let api = BrenderApi::new(config)?;
+    let pool = |name, status| {
+        json!({"pool":name,"status":status,"provider":"gcp","region":"east","gpu":"l4",
+        "backend":"test","cpu":4,"memory_gib":8,"enabled":true,"image_ready":true,
+        "price_nano_usd_per_second":1,"max_workers":2})
+    };
+    let serve = async {
+        server
+            .accept("GET /v1/health")
+            .await?
+            .answer(200, json!({"version":"v","worker_protocols":[4]}))
+            .await?;
+        server
+            .accept("GET /v1/pools")
+            .await?
+            .answer(
+                200,
+                json!({"paused":false,"pools":[pool("first","offline"),pool("second","ready")]}),
+            )
+            .await
+    };
+    let (report, wire) = tokio::join!(api.doctor(DoctorMode::Online), serve);
+    wire?;
+    assert!(
+        report
+            .checks
+            .iter()
+            .map(|check| check.id)
+            .eq(["config", "health", "auth", "pools", "targets"])
+    );
+    assert_eq!(status(&report, "auth")?, Check::Valid);
+    assert_eq!(status(&report, "targets")?, Check::InvalidTargets);
+    let hint = report
+        .checks
+        .last()
+        .and_then(|t| t.hint.as_deref())
+        .ok_or("missing target hint")?;
+    for detail in [
+        "default_target -> gcp/l4 (second)",
+        "draw -> gcp/l4 (second)",
+        "broken -> unknown target 'missing'",
+        "down -> no usable pool",
+        "first (offline)",
+    ] {
+        assert!(hint.contains(detail), "{hint}");
+    }
+    Ok(())
+}
+
+#[test]
+fn file_keys_are_relative_to_config_and_diagnostics_omit_source_text() -> Test {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("client.toml");
+    let private = tempfile::NamedTempFile::new_in(folder.path())?;
+    fs::write(private.path(), format!("{}\n", key()))?;
+    let load = |text: &str| -> Test<Result<ClientConfig, ClientError>> {
+        fs::write(&path, format!("api_url='https://example.com'\n{text}"))?;
+        Ok(ClientConfig::from_environment(|name| {
+            (name == "BRENDER_CONFIG").then(|| path.display().to_string())
+        }))
+    };
+    let file_name = private
+        .path()
+        .file_name()
+        .ok_or("missing file name")?
+        .to_string_lossy();
+    for name in ["default_target", "default_pool"] {
+        let config = load(&format!("api_key_file='{file_name}'\n{name}='draw'"))??;
+        assert_eq!(config.default_target.as_deref(), Some("draw"));
+    }
+    for (text, problem) in [
+        (
+            format!("api_key='{}'\napi_key_file='private'", key()),
+            ConfigProblem::ConflictingKeySources,
+        ),
+        (format!("api_ky='{}'", key()), ConfigProblem::InvalidToml),
+        ("api_key_file='absent'".into(), ConfigProblem::ReadKey),
+        (String::new(), ConfigProblem::MissingKey),
+    ] {
+        let error = load(&text)?.err().ok_or("accepted bad config")?;
+        assert!(matches!(error,ClientError::InvalidConfig(p) if p==problem));
+        assert!(!format!("{error:?}{error}").contains(&key()));
+    }
+    assert!(matches!(
+        ClientConfig::validate_url("https://example.com/query"),
+        Err(ClientError::InvalidConfig(ConfigProblem::InvalidUrl))
+    ));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn private_key_rejects_symlinks_directories_and_non_exact_modes() -> Test {
+    use brender_client::read_private_key;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let folder = tempfile::tempdir()?;
+    let file = tempfile::NamedTempFile::new_in(folder.path())?;
+    fs::write(file.path(), key())?;
+    let alias = folder.path().join("alias");
+    symlink(file.path(), &alias)?;
+    for path in [alias.as_path(), folder.path()] {
+        assert!(matches!(
+            read_private_key(path),
+            Err(ClientError::InvalidConfig(ConfigProblem::NotRegular))
+        ));
+    }
+    fs::set_permissions(file.path(), fs::Permissions::from_mode(0o400))?;
+    assert!(matches!(
+        read_private_key(file.path()),
+        Err(ClientError::InvalidConfig(ConfigProblem::KeyPermissions))
+    ));
+    Ok(())
+}
+
+#[test]
+fn loading_disallows_nested_presets_with_no_server_contact() -> Test {
+    let config = tempfile::NamedTempFile::new()?;
+    fs::write(config.path(), "[targets]\ndraw=['next']\nnext=['gpu']")?;
+    let loaded = ClientConfig::from_environment(|name| match name {
+        "BRENDER_CONFIG" => Some(config.path().display().to_string()),
+        "BRENDER_API_URL" => Some("https://example.com".into()),
+        "BRENDER_API_KEY" => Some(key()),
+        _ => None,
+    });
+    assert!(matches!(
+        loaded,
+        Err(ClientError::InvalidConfig(ConfigProblem::InvalidTarget))
+    ));
+    Ok(())
+}
+
+#[test]
+fn doctor_serializes_config_failure_and_skipped_probes_as_tagged_checks() -> Test {
+    let report = DoctorReport::from_config_problem(&ConfigProblem::MissingUrl);
+    let json = serde_json::to_value(report)?;
+    assert_eq!(
+        json.pointer("/checks/0"),
+        Some(&json!({"id":"config","status":"invalid_config","hint":"missing API URL"}))
+    );
+    let checks = json
+        .get("checks")
+        .and_then(Value::as_array)
+        .ok_or("missing checks")?;
+    assert_eq!(checks.len(), 5);
+    for check in checks.iter().skip(1) {
+        assert_eq!(check.get("status"), Some(&json!("skipped")));
+    }
     Ok(())
 }

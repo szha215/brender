@@ -10,15 +10,17 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ImageFormat {
     #[default]
     Png,
-    Exr,
     Jpeg,
+    Exr,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CommandKind {
     #[default]
@@ -27,6 +29,7 @@ pub enum CommandKind {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum FailureReason {
     FramesFailed,
@@ -229,3 +232,25 @@ pub struct Download {
 }
 
 redacted_display!(SignedUpload, Download);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum IntegrityError {
+    #[error("download size mismatch")]
+    SizeMismatch,
+    #[error("download MD5 mismatch")]
+    Md5Mismatch,
+}
+
+impl Download {
+    pub fn verify(&self, bytes: &[u8]) -> Result<(), IntegrityError> {
+        use md5::Digest;
+        if i64::try_from(bytes.len()) != Ok(self.size.into()) {
+            return Err(IntegrityError::SizeMismatch);
+        }
+        let digest: [u8; 16] = md5::Md5::digest(bytes).into();
+        if Md5::from(digest) != self.md5 {
+            return Err(IntegrityError::Md5Mismatch);
+        }
+        Ok(())
+    }
+}

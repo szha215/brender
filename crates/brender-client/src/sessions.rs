@@ -1,19 +1,13 @@
-use std::time::Duration;
-
 use brender_protocol::{
     client::{
-        CommandAnswer, CommandList, CommandRequest, CommandState, CommandSummary, SessionAnswer,
-        SessionList, SessionRequest,
+        CommandAnswer, CommandList, CommandRequest, CommandSummary, SessionAnswer, SessionList,
+        SessionRequest,
     },
     types::{Count, OperationId, Positive, SessionId, WaitSeconds},
     wire::CommandKind,
 };
-use tokio::time::Instant;
 
-use crate::{
-    BrenderApi, ClientError, Result,
-    api::{Retry, wait_query},
-};
+use crate::{BrenderApi, ClientError, Result, api::RequestKind};
 
 const COMMAND_PAGE_SIZE: usize = 20;
 
@@ -26,8 +20,11 @@ impl BrenderApi {
         request
             .validate()
             .map_err(|_| ClientError::InvalidRequest)?;
-        self.call(self.keyed("sessions", key)?.json(request), Retry::Reconcile)
-            .await
+        self.call(
+            self.keyed("sessions", key)?.json(request),
+            RequestKind::Reconcile,
+        )
+        .await
     }
 
     pub async fn list_sessions(
@@ -39,19 +36,27 @@ impl BrenderApi {
             self.get("sessions")
                 .query(&[("limit", limit)])
                 .query(&[("page", page)]),
-            Retry::Idempotent,
+            RequestKind::Idempotent,
         )
         .await
     }
 
     pub async fn session_status(&self, id: &SessionId) -> Result<SessionAnswer> {
-        self.call(self.get(&format!("sessions/{id}")), Retry::Idempotent)
+        self.call(self.get(&format!("sessions/{id}")), RequestKind::Idempotent)
             .await
     }
 
     pub async fn stop_session(&self, id: &SessionId) -> Result<SessionAnswer> {
-        self.call(self.post(&format!("sessions/{id}/stop")), Retry::Reconcile)
-            .await
+        let answer: SessionAnswer = self
+            .call(
+                self.post(&format!("sessions/{id}/stop")),
+                RequestKind::Reconcile,
+            )
+            .await?;
+        if answer.session_id != *id {
+            return Err(ClientError::OutcomeUnknown);
+        }
+        Ok(answer)
     }
 
     pub async fn submit_command(
@@ -68,12 +73,12 @@ impl BrenderApi {
             .query(&[("wait_seconds", wait)])
             .query(&[("pictures", "inline")])
             .json(request);
-        let answer: CommandAnswer = self.call(post, Retry::Reconcile).await?;
+        let answer: CommandAnswer = self.call(post, RequestKind::Reconcile).await?;
         if answer.command_id != request.command_id
             || answer.generation != request.generation
             || answer.kind != request.kind
         {
-            return Err(ClientError::Json);
+            return Err(ClientError::OutcomeUnknown);
         }
         Ok(answer)
     }
@@ -103,7 +108,7 @@ impl BrenderApi {
                 .get(&format!("sessions/{id}/commands"))
                 .query(&[("after_sequence", sequence)])
                 .query(&[("limit", COMMAND_PAGE_SIZE)]);
-            let page: CommandList = self.call(request, Retry::Idempotent).await?;
+            let page: CommandList = self.call(request, RequestKind::Idempotent).await?;
             let finished = page.commands.len() < COMMAND_PAGE_SIZE;
             for command in page.commands {
                 if i64::from(command.sequence) <= sequence {
@@ -115,33 +120,6 @@ impl BrenderApi {
             if finished {
                 return Ok(commands);
             }
-        }
-    }
-
-    pub async fn wait_for_command(
-        &self,
-        id: &SessionId,
-        command: &OperationId,
-        budget: Duration,
-    ) -> Result<CommandAnswer> {
-        let start = Instant::now();
-        let mut cursor = None;
-        loop {
-            let remaining = budget.saturating_sub(start.elapsed());
-            let request = self
-                .get(&format!("sessions/{id}/commands/{command}"))
-                .query(&wait_query(remaining, cursor.as_deref()))
-                .query(&[("pictures", "inline")]);
-            let answer: CommandAnswer = self
-                .call_within(remaining, request, Retry::Idempotent)
-                .await?;
-            if answer.command_id != *command {
-                return Err(ClientError::Json);
-            }
-            if !matches!(answer.state, CommandState::Pending | CommandState::Running) {
-                return Ok(answer);
-            }
-            cursor = Some(answer.cursor);
         }
     }
 }

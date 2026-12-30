@@ -1,6 +1,6 @@
 use std::{fs, time::Duration};
 
-use brender_client::{BrenderApi, ClientConfig, ClientError};
+use brender_client::{BrenderApi, ClientConfig, ClientError, Overwrite};
 use brender_protocol::{client::SceneState, wire::Download};
 use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt, time::sleep};
@@ -90,7 +90,7 @@ async fn rejects_untrusted_blob_origins_before_connecting() -> Test {
         (&local, "http://example.com"),
     ] {
         let error = api
-            .download(&blob(url)?, &path, false)
+            .download(&blob(url)?, &path, Overwrite::Refuse)
             .await
             .err()
             .ok_or("plaintext URL accepted")?;
@@ -147,8 +147,10 @@ async fn four_downloads_run_before_the_fifth_and_preserve_frame_order() -> Test 
             .await
     };
     let id = JOB.parse()?;
-    let (files, wire_result) =
-        tokio::join!(api.download_job_frames(&id, folder.path(), false), serve);
+    let (files, wire_result) = tokio::join!(
+        api.download_job_frames(&id, folder.path(), Overwrite::Refuse),
+        serve
+    );
     wire_result?;
     let files = files?;
     assert_eq!(files.len(), 5);
@@ -182,11 +184,12 @@ async fn interrupted_body_resumes_with_range_and_verified_file_needs_no_second_r
         next.bytes(206, "Content-Range: bytes 1-2/3\r\n", b"bc")
             .await
     };
-    let (result, wire_result) = tokio::join!(api.download(&download, &path, false), serve);
+    let (result, wire_result) =
+        tokio::join!(api.download(&download, &path, Overwrite::Refuse), serve);
     wire_result?;
     result?;
     drop(server);
-    api.download(&download, &path, false).await?;
+    api.download(&download, &path, Overwrite::Refuse).await?;
     assert_eq!(fs::read(path)?, b"abc");
     Ok(())
 }
@@ -200,7 +203,7 @@ async fn checksum_and_length_failures_clean_up_without_replacing_existing_file()
     fs::write(&path, b"old")?;
     let download = blob(&server.url)?;
     assert!(matches!(
-        api.download(&download, &path, false).await,
+        api.download(&download, &path, Overwrite::Refuse).await,
         Err(ClientError::DestinationExists)
     ));
     for body in [b"bad".as_slice(), b"abcd", b"abc"] {
@@ -211,7 +214,8 @@ async fn checksum_and_length_failures_clean_up_without_replacing_existing_file()
                 .bytes(200, "", body)
                 .await
         };
-        let (result, wire_result) = tokio::join!(api.download(&download, &path, true), serve);
+        let (result, wire_result) =
+            tokio::join!(api.download(&download, &path, Overwrite::Replace), serve);
         wire_result?;
         match body {
             b"bad" => assert!(matches!(result, Err(ClientError::IntegrityMismatch))),
@@ -250,7 +254,8 @@ async fn gzip_is_checked_and_published_as_raw_bytes() -> Test {
                 .bytes(200, "Content-Encoding: gzip\r\n", &gzip)
                 .await
         };
-        let (result, wire_result) = tokio::join!(api.download(&download, &path, false), serve);
+        let (result, wire_result) =
+            tokio::join!(api.download(&download, &path, Overwrite::Refuse), serve);
         wire_result?;
         if md5.starts_with('0') {
             assert!(matches!(result, Err(ClientError::IntegrityMismatch)));
@@ -278,7 +283,7 @@ async fn deadline_cancels_stalled_transfer_and_drops_temporary_file() -> Test {
         assert_eq!(fs::read_dir(folder.path())?.count(), 1);
         Test::Ok(get)
     };
-    let (result, held) = tokio::join!(api.download(&download, &path, false), serve);
+    let (result, held) = tokio::join!(api.download(&download, &path, Overwrite::Refuse), serve);
     drop(held?);
     assert!(matches!(result, Err(ClientError::DeadlineExceeded)));
     assert_eq!(fs::read_dir(folder.path())?.count(), 0);
@@ -297,8 +302,10 @@ async fn manifest_rejects_a_frame_with_a_different_digest_before_storage_access(
             "frames":[{"number":1,"state":"done","download":{"url":"http://example.com","size":3,"md5":"0".repeat(32)}}]
         })).await
     };
-    let (result, wire_result) =
-        tokio::join!(api.download_job_frames(&id, folder.path(), false), serve);
+    let (result, wire_result) = tokio::join!(
+        api.download_job_frames(&id, folder.path(), Overwrite::Refuse),
+        serve
+    );
     wire_result?;
     assert!(matches!(result, Err(ClientError::IntegrityMismatch)));
     assert!(folder.path().join(format!("manifest-{JOB}.json")).is_file());
@@ -313,7 +320,7 @@ async fn rejects_future_manifest_version_before_listing_frames() -> Test {
     let folder = tempfile::tempdir()?;
     let id = JOB.parse()?;
     let (result, wire_result) = tokio::join!(
-        api.download_job_frames(&id, folder.path(), false),
+        api.download_job_frames(&id, folder.path(), Overwrite::Refuse),
         send_manifest(&server, 2, "5cce9f442f4a4e7e9886daa5c669882e")
     );
     wire_result?;
@@ -506,7 +513,7 @@ async fn rejects_oversized_chunked_stream_without_waiting_for_end_of_body() -> T
             .await?;
         Test::Ok(request)
     };
-    let (result, held) = tokio::join!(api.download(&download, &path, false), serve);
+    let (result, held) = tokio::join!(api.download(&download, &path, Overwrite::Refuse), serve);
     drop(held?);
     assert!(matches!(result, Err(ClientError::TooLarge)));
     assert_eq!(fs::read_dir(folder.path())?.count(), 0);
@@ -523,7 +530,7 @@ async fn symlink_destination_is_never_followed_or_replaced() -> Test {
     let path = folder.path().join("link");
     fs::write(&target, b"old")?;
     std::os::unix::fs::symlink(&target, &path)?;
-    for overwrite in [false, true] {
+    for overwrite in [Overwrite::Refuse, Overwrite::Replace] {
         assert!(matches!(
             api.download(&blob(&server.url)?, &path, overwrite).await,
             Err(ClientError::DestinationExists)
@@ -553,7 +560,8 @@ async fn download_deadline_resets_on_stream_progress() -> Test {
         }
         Test::Ok(())
     };
-    let (result, wire_result) = tokio::join!(api.download(&download, &path, false), serve);
+    let (result, wire_result) =
+        tokio::join!(api.download(&download, &path, Overwrite::Refuse), serve);
     result?;
     wire_result?;
     assert_eq!(fs::read(path)?, b"abc");
@@ -615,7 +623,8 @@ async fn range_ignored_restarts_the_digest_and_counts_replayed_bytes_as_activity
         second.stream.write_all(b"bc").await?;
         Test::Ok(())
     };
-    let (result, wire_result) = tokio::join!(api.download(&download, &path, false), serve);
+    let (result, wire_result) =
+        tokio::join!(api.download(&download, &path, Overwrite::Refuse), serve);
     result?;
     wire_result?;
     assert_eq!(fs::read(path)?, b"abc");
@@ -640,9 +649,66 @@ async fn repeated_storage_failures_exhaust_the_retry_window_without_leaving_a_pa
         }
         Test::Ok(())
     };
-    let (result, wire_result) = tokio::join!(api.download(&download, &path, false), serve);
+    let (result, wire_result) =
+        tokio::join!(api.download(&download, &path, Overwrite::Refuse), serve);
     wire_result?;
     assert!(matches!(result, Err(ClientError::DeadlineExceeded)));
     assert_eq!(fs::read_dir(folder.path())?.count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_future_removes_partial_download_off_the_runtime_thread() -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?;
+    let folder = tokio::task::spawn_blocking(tempfile::tempdir).await??;
+    let target = folder.path().join("image");
+    let download = blob(&server.url)?;
+    let held = tokio::select! {
+        result = api.download(&download, &target, Overwrite::Refuse) => {
+            return Err(format!("download finished before response {result:?}").into());
+        }
+        request = server.accept("GET /raw?signature=secret") => request?,
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while tokio::fs::read_dir(folder.path())
+            .await?
+            .next_entry()
+            .await?
+            .is_some()
+        {
+            tokio::task::yield_now().await;
+        }
+        Test::Ok(())
+    })
+    .await??;
+    assert!(!tokio::fs::try_exists(target).await?);
+    drop(held);
+    tokio::task::spawn_blocking(move || folder.close()).await??;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn missing_temporary_path_does_not_mask_a_bad_digest() -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?;
+    let folder = tokio::task::spawn_blocking(tempfile::tempdir).await??;
+    let target = folder.path().join("frame");
+    let download = blob(&server.url)?;
+    let serve = async {
+        let request = server.accept("GET /raw?signature=secret").await?;
+        let temp = tokio::fs::read_dir(folder.path())
+            .await?
+            .next_entry()
+            .await?
+            .ok_or("missing partial")?;
+        tokio::fs::remove_file(temp.path()).await?;
+        request.bytes(200, "", b"bad").await
+    };
+    let (answer, wire) = tokio::join!(api.download(&download, &target, Overwrite::Refuse), serve);
+    wire?;
+    tokio::task::spawn_blocking(move || folder.close()).await??;
+    assert!(matches!(answer, Err(ClientError::IntegrityMismatch)));
     Ok(())
 }

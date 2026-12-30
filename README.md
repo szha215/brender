@@ -18,7 +18,8 @@ service address and key.
 
 ```toml
 api_url = "http://127.0.0.1:8680"
-default_pool = "draw"
+api_key_file = "api.key"
+default_target = "draw"
 
 [targets]
 draw = ["mac-1", "gcp/l4"]
@@ -26,15 +27,43 @@ final = ["gcp/pro6000"]
 ```
 
 `BRENDER_API_URL` takes precedence over `BRENDER_URL`, then `api_url`.
-Supply the key through `BRENDER_API_KEY`, `BRENDER_API_KEY_FILE` or the
-`api_key` setting, in that order. Keep any file containing a key private
-(mode 0600 on Unix). Use HTTPS outside loopback.
+Supply the key through `BRENDER_API_KEY`, then `BRENDER_API_KEY_FILE`, then
+the configuration file. Choose either `api_key_file` or inline `api_key`.
+Relative key paths in TOML resolve from the configuration file's directory.
+Use a regular file with mode 0600 on Unix. Key file symlinks are rejected.
+Use HTTPS outside loopback. Existing `default_pool` settings still work as
+an alias for `default_target`.
 
 Call `ClientConfig::resolve_target` with the result of `BrenderApi::list_pools`.
-It returns placements in preset order. An ambiguous shorthand returns the
-matching pool IDs so you can choose an exact pool. Use one idempotency key
-per job submission, retry or session start. Reuse that key when repeating
-the same request after an uncertain outcome.
+Presets can contain pool selectors and cannot reference other presets.
+The client validates the whole preset, selects the first usable entry and
+reports which entries it skipped. In the example, `draw` can select a paid cloud
+pool if `mac-1` is disabled, offline or missing an image. Passing an exact
+pool ID directly preserves that choice. An inferred filter pins the GPU
+checked during selection. An ambiguous shorthand returns matching pool IDs.
+Online `doctor` checks the default and all presets.
+
+## Requests and waits
+
+Use one idempotency key per job submission, retry or session start. Reuse
+it when repeating the same request after an uncertain outcome.
+`ClientError::is_outcome_unknown` signals an uncertain mutation. Failed
+reads keep their transport or decoding errors.
+
+`BrenderApi::with_policy` shares the connection pool and scopes settings to
+the returned handle. The deadline bounds an RPC across retries. Set it to
+`None` for an open-ended call without automatic retries. Byte transfers
+reset the idle timer on progress. Session, command and job waits use their
+own overall budgets. On expiry, `WaitOutcome::StillRunning` carries the last
+observed answer. Persistent transport or service failures return an error.
+Pass a submitted command answer to `wait_for_command_until` to resume from
+its cursor and verify identity, generation, sequence and kind.
+
+`stop_and_reconcile` distinguishes a pending stop from a confirmed end.
+After an end it allows at least 60 seconds to check command history.
+`StopOutcome::EndedUnverified` preserves the terminal session if that check
+fails. Only started runs after the last confirmed save count as lost changes.
+Check warnings for incomplete saves and missing packed assets.
 
 ## Architecture
 

@@ -43,6 +43,7 @@ pub struct SceneAnswer {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
     Local,
@@ -50,8 +51,39 @@ pub enum Provider {
     Aws,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Placement {
+    Auto,
+    Pool(PoolId),
+    #[non_exhaustive]
+    Filter {
+        provider: Option<Provider>,
+        region: Option<Region>,
+        gpu: Option<Gpu>,
+    },
+}
+
+impl Placement {
+    #[must_use]
+    pub fn filter(
+        provider: Option<Provider>,
+        region: Option<Region>,
+        gpu: Option<Gpu>,
+    ) -> Option<Self> {
+        (provider.is_some() || region.is_some() || gpu.is_some()).then_some(Self::Filter {
+            provider,
+            region,
+            gpu,
+        })
+    }
+}
+
+pub trait Placed {
+    fn set_placement(&mut self, placement: Placement) -> Result<(), &'static str>;
+}
+
 macro_rules! placed_request {
-    ($name:ident { $($fields:tt)* } $(, $validate:ident)?) => {
+    ($name:ident $(with $auto:ident)? { $($fields:tt)* } $(, $validate:ident)?) => {
         checked_struct! {
             #[serde(deny_unknown_fields)]
             pub struct $name {
@@ -64,6 +96,23 @@ macro_rules! placed_request {
                 #[serde(skip_serializing_if = "Option::is_none")]
                 pub gpu: Option<Gpu>,
                 $($fields)*
+            }
+        }
+
+        impl Placed for $name {
+            fn set_placement(&mut self, placement: Placement) -> Result<(), &'static str> {
+                $(let $auto = (placement == Placement::Auto).then_some(true);)?
+                let fields = match placement {
+                    Placement::Auto => (None, None, None, None),
+                    Placement::Pool(pool) => (Some(pool), None, None, None),
+                    Placement::Filter { provider: None, region: None, gpu: None } => {
+                        return Err("empty placement filter");
+                    }
+                    Placement::Filter { provider, region, gpu } => (None, provider, region, gpu),
+                };
+                (self.pool, self.provider, self.region, self.gpu) = fields;
+                $(self.$auto = $auto;)?
+                Ok(())
             }
         }
 
@@ -104,16 +153,20 @@ impl JobRequest {
     }
 }
 
-placed_request!(RetryRequest {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub auto: bool,
+fn present_auto<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(de).map(Some)
+}
+
+placed_request!(RetryRequest with auto {
+    #[serde(default, deserialize_with = "present_auto", skip_serializing_if = "Option::is_none")]
+    pub auto: Option<bool>,
 }, validate_request);
 
 pub type JobRetryRequest = RetryRequest;
 
 impl RetryRequest {
     fn validate_request(&self) -> Result<(), &'static str> {
-        if self.auto
+        if self.auto == Some(true)
             && (self.pool.is_some()
                 || self.provider.is_some()
                 || self.region.is_some()
@@ -162,6 +215,7 @@ impl CommandRequest {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CommandState {
     Pending,
@@ -221,6 +275,7 @@ impl CommandAnswer {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PoolStatus {
     Ready,

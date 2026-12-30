@@ -373,3 +373,20 @@ fn session_call_requires_a_positive_generation_and_forbids_poll_fields() -> Test
     rejects::<SessionCall>(json!({"generation":0}), "Positive below minimum")?;
     rejects::<SessionCall>(json!({}), "missing field `generation`")
 }
+
+#[test]
+fn placed_requests_reject_unknown_fields_despite_shared_placement() -> TestResult {
+    use brender_protocol::client::{RetryRequest, SessionRequest};
+    let reason = "unknown field `regoin`";
+    let hash = "a".repeat(64);
+    rejects::<RetryRequest>(json!({"gpu":"l4","regoin":"east"}), reason)?;
+    rejects::<SessionRequest>(
+        json!({"scene_sha256":hash,"provider":"gcp","regoin":"east"}),
+        reason,
+    )?;
+    rejects::<JobRequest>(
+        json!({"scene_sha256":hash,"frames":[1],"regoin":"east"}),
+        reason,
+    )?;
+    rejects::<RetryRequest>(json!({"auto":null}), "boolean")
+}
