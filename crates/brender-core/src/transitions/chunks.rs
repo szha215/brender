@@ -20,6 +20,7 @@ pub struct FrameCall<'a> {
     pub frame: FrameNumber,
     pub now: UtcTime,
 }
+#[derive(Clone)]
 pub struct Commit {
     pub attempt_id: String,
     pub stored: StoredObject,

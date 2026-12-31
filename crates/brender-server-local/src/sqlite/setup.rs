@@ -6,7 +6,7 @@ use std::{
 
 use brender_core::{
     models::{ApiKey, KeyRole, Outcome, UtcTime},
-    settings::{BlobBackend, Settings},
+    settings::{BlobBackend, Settings, StateBackend},
     tokens::{TokenKind, hash_secret, new_key_id, new_secret, token_text},
 };
 
@@ -116,6 +116,12 @@ pub fn first_admin_key(
     settings: &Settings,
     now: UtcTime,
 ) -> ServerResult<Option<PathBuf>> {
+    if settings.state_backend == StateBackend::Firestore
+        || settings.blob_backend == BlobBackend::Gcs
+        || settings.first_admin_key_id.is_some()
+    {
+        return Ok(None);
+    }
     let Some(sqlite_path) = settings.sqlite_path.as_deref() else {
         return Ok(None);
     };

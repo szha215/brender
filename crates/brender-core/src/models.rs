@@ -1,6 +1,7 @@
 pub use brender_protocol::{
     client::{
-        CommandState, JobState, PoolStatus, Provider, SceneState, SessionState, WaitingReason,
+        BillPart, CommandState, JobState, PoolStatus, Provider, SceneState, SessionState,
+        WaitingReason,
     },
     types::{FrameNumber, Milliseconds, NanoUsd, SecretString, UtcTime},
     wire::{
@@ -400,14 +401,6 @@ impl PeriodTotals {
             settled_nano_usd: NanoUsd::default(),
         }
     }
-}
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Copy, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum BillPart {
-    Gpu,
-    Cpu,
-    Memory,
-    Other,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BillLine {

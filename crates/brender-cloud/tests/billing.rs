@@ -541,8 +541,13 @@ async fn billing_handles_errors_missing_job_complete_exact_i64_and_exponent_boun
 async fn handle_incomplete_or_neg_shift(
     State((m, _)): State<(Arc<Mutex<String>>, Arc<std::sync::atomic::AtomicUsize>)>,
 ) -> Json<Value> {
-    if *m.lock().await == "neg_shift" {
-        let huge = format!("{}e-1", "9".repeat(210));
+    let mode = m.lock().await.clone();
+    if mode == "neg_shift" || mode == "neg_shift_e41" || mode == "round_e41" {
+        let amount = match mode.as_str() {
+            "neg_shift" => format!("{}e-1", "9".repeat(210)),
+            "neg_shift_e41" => format!("{}e-41", "9".repeat(202)),
+            _ => "6e-41".to_owned(),
+        };
         return Json(json!({
             "jobComplete": true,
             "schema": billing_schema(false),
@@ -553,7 +558,7 @@ async fn handle_incomplete_or_neg_shift(
                 export_time: "2026-12-31T10:00:00Z",
                 currency: "USD",
                 rate: Some("1"),
-                cost: &huge,
+                cost: &amount,
                 cost_at_list: Some("1"),
                 cost_type: "regular",
                 resource_name: None,
@@ -618,5 +623,19 @@ async fn billing_rejects_incomplete_paginated_page_and_oversized_negative_shift_
         reader.read_bill_days(t0, t1).await,
         Err(CloudError::BillUnavailable(msg)) if msg == "InvalidAmount"
     ));
+
+    *mode.lock().await = "neg_shift_e41".into();
+    assert!(matches!(
+        reader.read_bill_days(t0, t1).await,
+        Err(CloudError::BillUnavailable(msg)) if msg == "InvalidAmount"
+    ));
+
+    *mode.lock().await = "round_e41".into();
+    let days = reader.read_bill_days(t0, t1).await?;
+    let line = days
+        .get("2025-12-31")
+        .and_then(|v| v.first())
+        .ok_or("missing rounded e-41 line")?;
+    assert_eq!(line.cost_amount, format!("0.{}1", "0".repeat(39)));
     Ok(())
 }

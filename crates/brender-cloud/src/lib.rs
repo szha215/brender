@@ -2,8 +2,9 @@
 
 pub mod billing;
 pub mod cloudrun;
-mod decimal;
+pub mod decimal;
 pub mod ec2;
+pub mod firestore;
 pub mod gcs;
 pub mod google_auth;
 mod hex;

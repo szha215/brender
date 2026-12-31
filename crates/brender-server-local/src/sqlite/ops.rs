@@ -1,13 +1,16 @@
+use std::collections::BTreeMap;
+
 use brender_core::{
     ledger::{self, Account},
     limits,
     models::{
-        ApiKey, Chunk, Command, CommandResult, Controls, Correction, Decision, EndEvidence,
-        HostOrder, HostOrderSummary, HostState, ImageSlot, Job, JobFailure, JobSpec, KeptSlot,
-        KeyRole, LedgerEntry, NanoUsd, Outcome, PeriodTotals, Phases, PinnedImage, Pool, Project,
-        Refusal, RefusalDetail, Save, Scene, Seconds, Session, StoredObject, TickTurn, UtcTime,
-        WaitingReason, Work, Worker,
+        ApiKey, BillDay, BillLine, Chunk, Command, CommandResult, Controls, Correction, Decision,
+        EndEvidence, HostOrder, HostOrderSummary, HostState, ImageSlot, Job, JobFailure, JobSpec,
+        KeptSlot, KeyRole, LedgerEntry, NanoUsd, Outcome, PeriodTotals, Phases, PinnedImage, Pool,
+        Project, Refusal, RefusalDetail, Save, Scene, Seconds, Session, StoredObject, TickTurn,
+        UtcTime, WaitingReason, Work, Worker,
     },
+    settings::{Backend, Settings},
     transitions::{
         chunks::{
             self, Claim, ClaimRequest, Commit, FrameCall, FrameCommitted, FrameFailed, LeaseId,
@@ -22,6 +25,41 @@ use brender_core::{
 
 use super::{SqliteState, Tx, records::ONLY};
 use crate::error::{ServerError, ServerResult};
+
+fn load_reserve_pools(
+    tx: &Tx<'_>,
+    settings: &Settings,
+    pool_id: &str,
+    shutting_down_overlap: &BTreeMap<String, u64>,
+    snap: &mut brender_core::scheduler::Snapshot,
+) -> ServerResult<()> {
+    if let Some(cfg) = settings.pool(pool_id)
+        && cfg.backend == Backend::Ec2
+    {
+        let mut open_vcpus = 0u64;
+        for p_cfg in settings
+            .pools
+            .iter()
+            .filter(|p| p.backend == Backend::Ec2 && p.region == cfg.region)
+        {
+            let pool = need(tx.get::<Pool>(&p_cfg.pool_id)?, "Pool")?;
+            let count = u64::try_from(pool.open_workers.len()).unwrap_or(u64::MAX);
+            open_vcpus = open_vcpus.saturating_add(count.saturating_mul(p_cfg.cpu));
+            snap.pools.push(pool);
+        }
+        if let Some(&overlap) = shutting_down_overlap.get(&cfg.region) {
+            let clamped = overlap.min(open_vcpus);
+            if clamped > 0 {
+                snap.shutting_down_overlap
+                    .insert(cfg.region.clone(), clamped);
+            }
+        }
+        return Ok(());
+    }
+    let pool = need(tx.get::<Pool>(pool_id)?, "Pool")?;
+    snap.pools.push(pool);
+    Ok(())
+}
 
 fn not_found_decision<T>(kind: &str) -> Decision<T> {
     Decision {
@@ -361,6 +399,30 @@ impl SqliteState {
                 return Ok(not_found_decision("pool"));
             };
             Ok(pools::decide_go_back_to_previous_image(pool, from_digest))
+        })
+    }
+
+    pub fn set_pool_ec2_vcpus(
+        &self,
+        tick_id: &str,
+        pool_id: &str,
+        shutting_down: u64,
+        extra_active: u64,
+        now: UtcTime,
+    ) -> ServerResult<Outcome<Pool>> {
+        self.transact(|tx| {
+            let Some(pool) = tx.get::<Pool>(pool_id)? else {
+                return Ok(not_found_decision("pool"));
+            };
+            let turn = tx.get::<TickTurn>(ONLY)?.unwrap_or_default();
+            Ok(pools::decide_set_pool_ec2_vcpus(
+                pool,
+                &turn,
+                tick_id,
+                shutting_down,
+                extra_active,
+                now,
+            ))
         })
     }
 
@@ -762,6 +824,7 @@ impl SqliteState {
     pub fn reserve_worker(
         &self,
         launch: Launch<'_>,
+        shutting_down_overlap: &BTreeMap<String, u64>,
         now: UtcTime,
     ) -> ServerResult<Outcome<Worker>> {
         let (day_key, month_key) = ledger::periods_of(now, &self.settings().time_zone)?;
@@ -798,8 +861,13 @@ impl SqliteState {
                     pool_id
                 }
             };
-            let pool = need(tx.get::<Pool>(&pool_id)?, "Pool")?;
-            snap.pools.push(pool);
+            load_reserve_pools(
+                tx,
+                self.settings(),
+                &pool_id,
+                shutting_down_overlap,
+                &mut snap,
+            )?;
             if let Some(host) = tx.get::<HostState>(&pool_id)? {
                 snap.hosts.push(host);
             }
@@ -1145,6 +1213,43 @@ impl SqliteState {
             Ok(ledger::decide_correct_settlement(
                 &account, &earlier, evidence, now,
             ))
+        })
+    }
+
+    pub fn expect_correction(
+        &self,
+        worker_id: &str,
+        execution_id: &str,
+        now: UtcTime,
+    ) -> ServerResult<Outcome<Pool>> {
+        self.transact(|tx| {
+            let Some(worker) = tx.get::<Worker>(worker_id)? else {
+                return Ok(not_found_decision("worker"));
+            };
+            let pool = need(tx.get::<Pool>(&worker.pool_id)?, "Pool")?;
+            Ok(ledger::decide_expect_correction(
+                &worker,
+                &pool,
+                execution_id,
+                now,
+            ))
+        })
+    }
+
+    pub fn replace_bill_day(
+        &self,
+        day: String,
+        lines: Vec<BillLine>,
+    ) -> ServerResult<Outcome<BillDay>> {
+        self.transact(|_tx| {
+            let record = BillDay { day, lines };
+            Ok(Decision {
+                outcome: Outcome::Done {
+                    value: record.clone(),
+                    repeated: false,
+                },
+                writes: vec![record.into()],
+            })
         })
     }
 

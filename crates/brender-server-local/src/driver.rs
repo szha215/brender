@@ -1,11 +1,15 @@
-use std::{collections::BTreeMap, sync::atomic::Ordering, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
+use brender_cloud::ports::Compute;
 use brender_core::{
     limits::allowance_seconds,
     models::{
-        Chunk, EndEvidence, EndReason, Ended, FrameState, Job, JobSpec, JobState, Outcome,
-        ProviderTimes, SceneState, StoredObject, TickTurn, UtcTime, Work, WorkerReport,
-        WorkerState,
+        Chunk, EndReason, FrameState, Job, JobSpec, JobState, Outcome, ProviderTimes, SceneState,
+        StoredObject, TickTurn, UtcTime, Work, WorkerReport, WorkerState,
     },
     scheduler::{self, Action, Launch as PlannedLaunch, Snapshot},
     settings::Backend,
@@ -21,6 +25,10 @@ use brender_core::{
 use serde::Serialize;
 
 use crate::{
+    driver_cloud::{
+        MachineLook, defer_cloud_cancel, dispatch_cloud_launch, inspect_cloud_pools,
+        run_late_cancels,
+    },
     error::{ServerError, ServerResult, fill_random},
     services::Services,
     sqlite::DueCleanup,
@@ -37,14 +45,16 @@ pub fn run_tick(services: &Services, in_request: bool) -> ServerResult<()> {
     let started = services.now();
     let mut turn = held_turn(services.state.begin_tick(&tick_id, started)?, &tick_id);
     let mut rounds: u64 = 0;
+    let mut late_cancels: BTreeMap<String, Arc<dyn Compute>> = BTreeMap::new();
+    let mut tick_err = None;
     while let Some(active) = turn {
         rounds = rounds.saturating_add(1);
-        let round_result = run_round(services, &tick_id, &active);
-        if let Err(err) = round_result {
+        if let Err(err) = run_round(services, &tick_id, &active, &mut late_cancels) {
             let _ = services
                 .state
                 .end_tick(&tick_id, active.round, false, services.now());
-            return Err(err);
+            tick_err = Some(err);
+            break;
         }
         let now = services.now();
         let may_again = if in_request {
@@ -53,12 +63,20 @@ pub fn run_tick(services: &Services, in_request: bool) -> ServerResult<()> {
             now.duration_since(started).as_secs()
                 < i64::try_from(services.settings.tick_turn_seconds).unwrap_or(120)
         };
-        turn = held_turn(
-            services
-                .state
-                .end_tick(&tick_id, active.round, may_again, now)?,
-            &tick_id,
-        );
+        match services
+            .state
+            .end_tick(&tick_id, active.round, may_again, now)
+        {
+            Ok(outcome) => turn = held_turn(outcome, &tick_id),
+            Err(err) => {
+                tick_err = Some(err);
+                break;
+            }
+        }
+    }
+    run_late_cancels(services, started, late_cancels);
+    if let Some(err) = tick_err {
+        return Err(err);
     }
     if !in_request {
         run_cleanups(services)?;
@@ -73,10 +91,15 @@ fn held_turn(outcome: Outcome<TickTurn>, tick_id: &str) -> Option<TickTurn> {
     }
 }
 
-fn run_round(services: &Services, tick_id: &str, turn: &TickTurn) -> ServerResult<()> {
-    let needs_replan = run_plan_pass(services, tick_id, turn)?;
+fn run_round(
+    services: &Services,
+    tick_id: &str,
+    turn: &TickTurn,
+    late_cancels: &mut BTreeMap<String, Arc<dyn Compute>>,
+) -> ServerResult<()> {
+    let needs_replan = run_plan_pass(services, tick_id, turn, late_cancels)?;
     if needs_replan {
-        let _ = run_plan_pass(services, tick_id, turn)?;
+        let _ = run_plan_pass(services, tick_id, turn, late_cancels)?;
     }
     let after_snap = services.state.scheduler_snapshot(services.now())?;
     for job in &after_snap.jobs {
@@ -87,14 +110,28 @@ fn run_round(services: &Services, tick_id: &str, turn: &TickTurn) -> ServerResul
     Ok(())
 }
 
-fn run_plan_pass(services: &Services, tick_id: &str, turn: &TickTurn) -> ServerResult<bool> {
+fn run_plan_pass(
+    services: &Services,
+    tick_id: &str,
+    turn: &TickTurn,
+    late_cancels: &mut BTreeMap<String, Arc<dyn Compute>>,
+) -> ServerResult<bool> {
     let mut snap = services.state.scheduler_snapshot(services.now())?;
-    let lookups = inspect_metal_pools(services, &mut snap)?;
+    let mut lookups = inspect_metal_pools(services, &mut snap)?;
+    inspect_cloud_pools(services, tick_id, &mut snap, &mut lookups, late_cancels)?;
     let now = services.now();
     let plan = scheduler::plan_tick(&services.settings, &snap, now)?;
     let mut replan = false;
     for action in plan.actions {
-        if execute_action(services, tick_id, turn, &snap, &lookups, action)? {
+        if execute_action(
+            services,
+            tick_id,
+            turn,
+            &snap,
+            &lookups,
+            action,
+            late_cancels,
+        )? {
             replan = true;
         }
     }
@@ -104,7 +141,7 @@ fn run_plan_pass(services: &Services, tick_id: &str, turn: &TickTurn) -> ServerR
 fn inspect_metal_pools(
     services: &Services,
     snap: &mut Snapshot,
-) -> ServerResult<BTreeMap<String, Lookup>> {
+) -> ServerResult<BTreeMap<String, MachineLook>> {
     let mut lookups = BTreeMap::new();
     let now = services.now();
     for pool_cfg in &services.settings.pools {
@@ -121,14 +158,14 @@ fn inspect_metal_pools(
             snap.unreadable.insert(pool_cfg.pool_id.clone());
         }
     }
-    let mut to_inspect: Vec<(String, String)> = snap
+    let mut to_inspect: BTreeSet<(String, String)> = snap
         .workers
         .iter()
         .map(|w| (w.pool_id.clone(), w.worker_id.clone()))
         .collect();
     for pool in &snap.pools {
         for wid in &pool.to_confirm {
-            to_inspect.push((pool.pool_id.clone(), wid.clone()));
+            to_inspect.insert((pool.pool_id.clone(), wid.clone()));
         }
     }
     for (pool_id, worker_id) in to_inspect {
@@ -139,53 +176,87 @@ fn inspect_metal_pools(
         {
             continue;
         }
-        if let Outcome::Done { value: lookup, .. } = services
-            .state
-            .host_lookup_worker(&pool_id, &worker_id, now)?
-        {
-            if let Some(evidence) = lookup_to_evidence(&lookup) {
-                snap.evidence.insert(worker_id.clone(), evidence);
-            }
-            if let Lookup::Active { execution_id, .. } = &lookup
-                && snap
-                    .workers
-                    .iter()
-                    .any(|w| w.worker_id == worker_id && w.execution_id.is_none())
-            {
-                let _ = services.state.record_launch(
-                    &worker_id,
-                    LaunchResult::Accepted(execution_id.clone()),
-                    now,
-                )?;
-            }
-            lookups.insert(worker_id, lookup);
-        }
+        inspect_one_metal_worker(services, &pool_id, &worker_id, now, snap, &mut lookups)?;
     }
     Ok(lookups)
 }
 
-fn lookup_to_evidence(lookup: &Lookup) -> Option<EndEvidence> {
+fn inspect_one_metal_worker(
+    services: &Services,
+    pool_id: &str,
+    worker_id: &str,
+    now: UtcTime,
+    snap: &mut Snapshot,
+    lookups: &mut BTreeMap<String, MachineLook>,
+) -> ServerResult<()> {
+    let Outcome::Done { value: lookup, .. } =
+        services.state.host_lookup_worker(pool_id, worker_id, now)?
+    else {
+        return Ok(());
+    };
+    let mut look = metal_lookup_to_look(lookup);
+    if let Some(exec_id) = look.execution_id().map(str::to_owned)
+        && let Some(pos) = snap
+            .workers
+            .iter()
+            .position(|w| w.worker_id == worker_id && w.state != WorkerState::Settled)
+    {
+        if snap
+            .workers
+            .get(pos)
+            .is_some_and(|w| w.execution_id.is_none())
+        {
+            match services.state.record_launch(
+                worker_id,
+                LaunchResult::Accepted(exec_id.clone()),
+                now,
+            )? {
+                Outcome::Done { value: updated, .. } => {
+                    if let Some(slot) = snap.workers.get_mut(pos) {
+                        *slot = updated;
+                    }
+                }
+                Outcome::Refused(_) => return Ok(()),
+            }
+        }
+        if snap
+            .workers
+            .get(pos)
+            .is_some_and(|w| w.execution_id.as_deref() != Some(exec_id.as_str()))
+        {
+            look = MachineLook::CouldNotLook {
+                reason: "the host shows another order under this worker ID".into(),
+                saw_a_machine: true,
+            };
+        }
+    }
+    if let Some(evidence) = look.to_evidence() {
+        snap.evidence.insert(worker_id.to_owned(), evidence);
+    }
+    lookups.insert(worker_id.to_owned(), look);
+    Ok(())
+}
+
+fn metal_lookup_to_look(lookup: Lookup) -> MachineLook {
     match lookup {
-        Lookup::Active { .. } => None,
-        Lookup::Ended(summary) => Some(match summary.started_at {
-            Some(started_at) => EndEvidence::Ended(Ended {
-                started_at,
-                ended_at: summary.ended_at,
-                provider_times: ProviderTimes::new(),
-            }),
-            None => EndEvidence::EndedWithoutStart,
-        }),
-        Lookup::NotThere { looked_at } => Some(EndEvidence::NotThere {
-            looked_at: *looked_at,
+        Lookup::Active { execution_id, .. } => MachineLook::Active { execution_id },
+        Lookup::Ended(summary) => MachineLook::Ended {
+            execution_id: summary.execution_id,
+            started_at: summary.started_at,
+            ended_at: summary.ended_at,
+            provider_times: ProviderTimes::new(),
+        },
+        Lookup::NotThere { looked_at } => MachineLook::NotThere {
+            looked_at,
             may_be_forgotten: false,
-        }),
+        },
         Lookup::CouldNotLook {
             reason,
             saw_a_machine,
-        } => Some(EndEvidence::CouldNotLook {
-            reason: reason.clone(),
-            saw_a_machine: *saw_a_machine,
-        }),
+        } => MachineLook::CouldNotLook {
+            reason,
+            saw_a_machine,
+        },
     }
 }
 
@@ -194,12 +265,15 @@ fn execute_action(
     tick_id: &str,
     turn: &TickTurn,
     snap: &Snapshot,
-    lookups: &BTreeMap<String, Lookup>,
+    lookups: &BTreeMap<String, MachineLook>,
     action: Action,
+    late_cancels: &mut BTreeMap<String, Arc<dyn Compute>>,
 ) -> ServerResult<bool> {
     let now = services.now();
     match action {
-        Action::Launch(launch) => launch_worker(services, tick_id, turn, snap, &launch),
+        Action::Launch(launch) => {
+            launch_worker(services, tick_id, turn, snap, &launch, late_cancels)
+        }
         Action::AskToYield(kept) => {
             let _ = services.state.ask_to_yield(kept)?;
             Ok(true)
@@ -248,20 +322,21 @@ fn execute_action(
             Ok(true)
         }
         Action::CleanJob(_) | Action::CleanSession(_) | Action::CleanScene { .. } => Ok(false),
-        other => execute_worker_action(services, snap, lookups, other, now),
+        other => execute_worker_action(services, snap, lookups, other, now, late_cancels),
     }
 }
 
 fn execute_worker_action(
     services: &Services,
     snap: &Snapshot,
-    lookups: &BTreeMap<String, Lookup>,
+    lookups: &BTreeMap<String, MachineLook>,
     action: Action,
     now: UtcTime,
+    late_cancels: &mut BTreeMap<String, Arc<dyn Compute>>,
 ) -> ServerResult<bool> {
     match action {
         Action::MarkLost(worker_id) => {
-            let ended = matches!(lookups.get(&worker_id), Some(Lookup::Ended(_)));
+            let ended = matches!(lookups.get(&worker_id), Some(MachineLook::Ended { .. }));
             if let Outcome::Done { value: worker, .. } =
                 services.state.mark_worker_lost(&worker_id, ended, now)?
                 && let Work::Session(sid) = &worker.work
@@ -289,7 +364,7 @@ fn execute_worker_action(
             Ok(true)
         }
         Action::Stop(wid) => {
-            stop_worker_action(services, snap, lookups, &wid, now)?;
+            stop_worker_action(services, snap, lookups, &wid, now, late_cancels)?;
             Ok(true)
         }
         Action::LookUp(wid) => {
@@ -299,25 +374,43 @@ fn execute_worker_action(
             Ok(false)
         }
         Action::Settle(wid) => {
-            settle_worker_action(services, snap, lookups, &wid, now)?;
+            settle_worker_action(services, snap, lookups, &wid, now, late_cancels)?;
             Ok(true)
         }
         Action::Correct(wid) => {
-            correct_worker_action(services, snap, lookups, &wid, now)?;
+            correct_worker_action(services, snap, lookups, &wid, now, late_cancels)?;
             Ok(false)
         }
         _ => Ok(false),
     }
 }
 
+fn cancel_execution(
+    services: &Services,
+    pool_id: &str,
+    execution_id: &str,
+    now: UtcTime,
+    late_cancels: &mut BTreeMap<String, Arc<dyn Compute>>,
+) -> ServerResult<()> {
+    let Some(pool_cfg) = services.settings.pool(pool_id) else {
+        return Ok(());
+    };
+    if pool_cfg.backend == Backend::Metal {
+        let _ = services.state.host_cancel(pool_id, execution_id, now)?;
+    } else {
+        defer_cloud_cancel(services, pool_id, execution_id, late_cancels);
+    }
+    Ok(())
+}
+
 fn end_worker_action(
     services: &Services,
-    lookups: &BTreeMap<String, Lookup>,
+    lookups: &BTreeMap<String, MachineLook>,
     worker_id: &str,
     reason: EndReason,
     now: UtcTime,
 ) -> ServerResult<()> {
-    let machine_ended = matches!(lookups.get(worker_id), Some(Lookup::Ended(_)));
+    let machine_ended = matches!(lookups.get(worker_id), Some(MachineLook::Ended { .. }));
     let end = End {
         reason,
         report: WorkerReport::default(),
@@ -334,15 +427,16 @@ fn end_worker_action(
 fn stop_worker_action(
     services: &Services,
     snap: &Snapshot,
-    lookups: &BTreeMap<String, Lookup>,
+    lookups: &BTreeMap<String, MachineLook>,
     worker_id: &str,
     now: UtcTime,
+    late_cancels: &mut BTreeMap<String, Arc<dyn Compute>>,
 ) -> ServerResult<()> {
     let Some(worker) = snap.workers.iter().find(|w| w.worker_id == worker_id) else {
         return Ok(());
     };
     if let Some(exec_id) = &worker.execution_id {
-        let _ = services.state.host_cancel(&worker.pool_id, exec_id, now)?;
+        cancel_execution(services, &worker.pool_id, exec_id, now, late_cancels)?;
     }
     let reason = if snap.controls.paused && snap.controls.stop_workers {
         EndReason::Paused
@@ -360,25 +454,24 @@ fn stop_worker_action(
 fn settle_worker_action(
     services: &Services,
     snap: &Snapshot,
-    lookups: &BTreeMap<String, Lookup>,
+    lookups: &BTreeMap<String, MachineLook>,
     worker_id: &str,
     now: UtcTime,
+    late_cancels: &mut BTreeMap<String, Arc<dyn Compute>>,
 ) -> ServerResult<()> {
     let Some(worker) = snap.workers.iter().find(|w| w.worker_id == worker_id) else {
         return Ok(());
     };
-    if let Some(Lookup::Active { execution_id, .. }) = lookups.get(worker_id) {
-        let _ = services
-            .state
-            .host_cancel(&worker.pool_id, execution_id, now)?;
+    if let Some(MachineLook::Active { execution_id }) = lookups.get(worker_id) {
+        cancel_execution(services, &worker.pool_id, execution_id, now, late_cancels)?;
         return Ok(());
     }
     if matches!(
         lookups.get(worker_id),
-        Some(Lookup::CouldNotLook { .. } | Lookup::NotThere { .. })
+        Some(MachineLook::CouldNotLook { .. } | MachineLook::NotThere { .. })
     ) && let Some(exec_id) = &worker.execution_id
     {
-        let _ = services.state.host_cancel(&worker.pool_id, exec_id, now)?;
+        cancel_execution(services, &worker.pool_id, exec_id, now, late_cancels)?;
     }
     if let Some(evidence) = snap.evidence.get(worker_id) {
         let _ = services.state.settle_worker(worker_id, evidence, now)?;
@@ -389,17 +482,47 @@ fn settle_worker_action(
 fn correct_worker_action(
     services: &Services,
     snap: &Snapshot,
-    lookups: &BTreeMap<String, Lookup>,
+    lookups: &BTreeMap<String, MachineLook>,
     worker_id: &str,
     now: UtcTime,
+    late_cancels: &mut BTreeMap<String, Arc<dyn Compute>>,
 ) -> ServerResult<()> {
-    if matches!(lookups.get(worker_id), Some(Lookup::CouldNotLook { .. })) {
+    if let Some(MachineLook::Active { execution_id }) = lookups.get(worker_id) {
+        if let Some(worker) = services.state.read_worker(worker_id)?
+            && worker
+                .execution_id
+                .as_deref()
+                .is_none_or(|known| known == execution_id.as_str())
+        {
+            let _ = services
+                .state
+                .expect_correction(worker_id, execution_id, now)?;
+            cancel_execution(services, &worker.pool_id, execution_id, now, late_cancels)?;
+        }
+        return Ok(());
+    }
+    if matches!(
+        lookups.get(worker_id),
+        Some(MachineLook::CouldNotLook { .. })
+    ) {
         if let Some(worker) = services.state.read_worker(worker_id)?
             && let Some(exec_id) = &worker.execution_id
         {
-            let _ = services.state.host_cancel(&worker.pool_id, exec_id, now)?;
+            cancel_execution(services, &worker.pool_id, exec_id, now, late_cancels)?;
         }
         return Ok(());
+    }
+    if let Some(MachineLook::Ended { execution_id, .. }) = lookups.get(worker_id) {
+        let Some(worker) = services.state.read_worker(worker_id)? else {
+            return Ok(());
+        };
+        if worker
+            .execution_id
+            .as_deref()
+            .is_some_and(|known| known != execution_id.as_str())
+        {
+            return Ok(());
+        }
     }
     if let Some(evidence) = snap.evidence.get(worker_id) {
         let _ = services
@@ -433,6 +556,7 @@ fn launch_worker(
     turn: &TickTurn,
     snap: &Snapshot,
     action: &PlannedLaunch,
+    late_cancels: &mut BTreeMap<String, Arc<dyn Compute>>,
 ) -> ServerResult<bool> {
     let Some((image_slot, image_digest, api_url)) = launch_target(services, snap, &action.work)?
     else {
@@ -451,7 +575,9 @@ fn launch_worker(
         work: action.work.clone(),
     };
     let Outcome::Done { value: worker, .. } =
-        services.state.reserve_worker(launch, services.now())?
+        services
+            .state
+            .reserve_worker(launch, &snap.shutting_down_overlap, services.now())?
     else {
         return Ok(true);
     };
@@ -460,18 +586,48 @@ fn launch_worker(
     {
         return Ok(false);
     }
-    let accepted = dispatch_metal_order(
+    let accepted = dispatch_worker_launch(
         services,
         &worker,
         image_slot,
         image_digest,
         api_url,
         &secret,
+        late_cancels,
     )?;
     if let Work::Session(sid) = &action.work {
         services.bell.ring(sid);
     }
     Ok(!accepted)
+}
+
+fn dispatch_worker_launch(
+    services: &Services,
+    worker: &brender_core::models::Worker,
+    image_slot: u8,
+    image_digest: String,
+    api_url: String,
+    secret: &brender_core::models::SecretString,
+    late_cancels: &mut BTreeMap<String, Arc<dyn Compute>>,
+) -> ServerResult<bool> {
+    let Some(pool_cfg) = services.settings.pool(&worker.pool_id) else {
+        return Ok(false);
+    };
+    match pool_cfg.backend {
+        Backend::Metal => {
+            dispatch_metal_order(services, worker, image_slot, image_digest, api_url, secret)
+        }
+        Backend::CloudRun | Backend::Ec2 => dispatch_cloud_launch(
+            services,
+            worker,
+            image_slot,
+            &image_digest,
+            api_url,
+            secret,
+            late_cancels,
+        ),
+        _ => Ok(false),
+    }
 }
 
 fn dispatch_metal_order(

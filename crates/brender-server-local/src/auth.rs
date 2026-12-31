@@ -1,6 +1,7 @@
 use axum::http::HeaderMap;
+use brender_cloud::ports::IdentityError;
 use brender_core::{
-    models::{ApiKey, KeyRole, Refusal, Scope, Worker, WorkerState},
+    models::{ApiKey, KeyRole, Refusal, Scope, Work, Worker, WorkerState},
     settings::Backend,
     tokens::{TokenKind, host_hash, read_token, same_hash, view_hash},
 };
@@ -230,7 +231,11 @@ pub async fn start_token(services: &Services, headers: &HeaderMap) -> ServerResu
     let token = bearer_token(headers)
         .ok_or_else(ApiError::token_invalid)?
         .to_owned();
-    services
+    let worker_id_header = headers
+        .get("x-brender-worker-identity")
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+    let (worker, cloud_run_audience) = services
         .blocking(move |svc| {
             let claim = read_token(TokenKind::Start, &token).ok_or_else(ApiError::token_invalid)?;
             let worker = svc
@@ -240,9 +245,67 @@ pub async fn start_token(services: &Services, headers: &HeaderMap) -> ServerResu
             if !same_hash(claim.secret_hash.expose(), worker.start_token_hash.expose()) {
                 return Err(ApiError::token_invalid().into());
             }
-            Ok(worker)
+            let pool = svc
+                .settings
+                .pool(&worker.pool_id)
+                .ok_or_else(ApiError::token_invalid)?;
+            if pool.backend != Backend::CloudRun {
+                return Ok((worker, None));
+            }
+            let api_url = match &worker.work {
+                Work::Job(id) => svc.state.read_job_spec(id)?.map(|s| s.api_url),
+                Work::Session(id) => svc.state.read_session(id)?.map(|s| s.api_url),
+            }
+            .ok_or_else(ApiError::token_invalid)?;
+            Ok((worker, Some(api_url)))
         })
+        .await?;
+    if let Some(audience) = cloud_run_audience {
+        verify_worker_identity(services, worker_id_header.as_deref(), &audience).await?;
+    }
+    Ok(worker)
+}
+
+async fn verify_worker_identity(
+    services: &Services,
+    token: Option<&str>,
+    audience: &str,
+) -> ServerResult<()> {
+    let Some(account) = services.settings.worker_service_account.as_deref() else {
+        return Err(ApiError::token_invalid().into());
+    };
+    let Some(token) = token.filter(|t| !t.is_empty()) else {
+        return Err(ApiError::token_invalid().into());
+    };
+    let Some(verifier) = services.identity.as_ref() else {
+        return Err(ApiError::token_invalid().into());
+    };
+    match verifier.verify_oidc_token(token, audience).await {
+        Ok(Some(email)) if email == account => Ok(()),
+        Ok(_) => Err(ApiError::token_invalid().into()),
+        Err(IdentityError::Unavailable(_)) => Err(ApiError::unavailable().into()),
+    }
+}
+
+pub async fn tick_caller(services: &Services, headers: &HeaderMap) -> ServerResult<()> {
+    let Some(account) = services.settings.tick_service_account.as_deref() else {
+        return Err(ApiError::unauthorized().into());
+    };
+    let Some(token) = bearer_token(headers).filter(|t| !t.is_empty()) else {
+        return Err(ApiError::unauthorized().into());
+    };
+    let Some(verifier) = services.identity.as_ref() else {
+        return Err(ApiError::unauthorized().into());
+    };
+    match verifier
+        .verify_oidc_token(token, &services.settings.public_url)
         .await
+    {
+        Ok(Some(email)) if email == account => Ok(()),
+        Ok(Some(_)) => Err(ApiError::forbidden().into()),
+        Ok(None) => Err(ApiError::unauthorized().into()),
+        Err(IdentityError::Unavailable(_)) => Err(ApiError::unavailable().into()),
+    }
 }
 
 pub async fn worker_token(

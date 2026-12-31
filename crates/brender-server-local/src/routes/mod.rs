@@ -26,6 +26,7 @@ pub mod admin;
 pub mod blobs;
 pub mod health;
 pub mod host;
+pub mod internal;
 pub mod jobs;
 pub mod scenes;
 pub mod session_worker;
@@ -34,11 +35,16 @@ pub mod spend;
 pub mod worker;
 
 pub fn build_router(services: Services) -> Router {
-    Router::new()
+    let mut router = Router::new()
         .merge(client_routes())
         .merge(admin_routes())
         .merge(host_and_worker_routes())
-        .route("/blobs/{*key}", put(blobs::upload).get(blobs::download))
+        .route("/internal/tick", post(internal::run_tick))
+        .route("/internal/bill", post(internal::read_the_bill));
+    if !services.blobs.is_gcs() {
+        router = router.route("/blobs/{*key}", put(blobs::upload).get(blobs::download));
+    }
+    router
         .fallback(fallback)
         .layer(axum::middleware::from_fn(
             crate::compression::zstd_json_middleware,
@@ -86,6 +92,7 @@ fn client_routes() -> Router<Services> {
         )
         .route("/v1/spend", get(spend::read_spend))
         .route("/v1/spend/lines", get(spend::read_lines))
+        .route("/v1/spend/actual", get(spend::read_actual))
 }
 
 fn admin_routes() -> Router<Services> {

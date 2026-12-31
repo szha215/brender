@@ -19,6 +19,7 @@ pub struct Call<'a> {
     pub worker_id: &'a str,
     pub generation: u64,
 }
+#[derive(Clone)]
 pub struct Submission {
     pub command_id: String,
     pub request_hash: String,

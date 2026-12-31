@@ -10,14 +10,15 @@ use brender_core::{
     models::{Correction, Cost, LedgerEntry, MoneyState, Refusal, Scope, Work},
 };
 use brender_protocol::{
-    client::{SpendGroup, SpendLines, SpendReport, SpendRow},
+    client::{ActualReport, SpendGroup, SpendLines, SpendReport, SpendRow},
     types::{Count, NanoUsd},
 };
 use jiff::{civil::Date, tz::TimeZoneDatabase};
 use serde::Deserialize;
 
 use crate::{
-    auth::{Caller, project_or_admin_key},
+    actual::build_actual_report,
+    auth::{Caller, admin_key, project_or_admin_key},
     error::{ApiError, ServerResult},
     money::{limits_left, period_limit, read_money},
     services::Services,
@@ -41,6 +42,29 @@ pub struct LinesQuery {
     pub first_day: Option<String>,
     pub last_day: Option<String>,
     pub page: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaysQuery {
+    pub first_day: Option<String>,
+    pub last_day: Option<String>,
+}
+
+pub async fn read_actual(
+    State(services): State<Services>,
+    headers: HeaderMap,
+    Query(query): Query<DaysQuery>,
+) -> ServerResult<Json<ActualReport>> {
+    let _ = admin_key(&services, &headers).await?;
+    let report = services
+        .blocking(move |svc| {
+            let (first_day, last_day) =
+                resolve_days(&svc, query.first_day.as_deref(), query.last_day.as_deref())?;
+            build_actual_report(&svc, &first_day, &last_day)
+        })
+        .await?;
+    Ok(Json(report))
 }
 
 pub async fn read_spend(
@@ -124,24 +148,7 @@ fn build_spend_report(
         query.first_day.as_deref(),
         query.last_day.as_deref(),
     )?;
-    let (entries, corrections) = collect_all(services, &first_day, &last_day, caller.project_id())?;
-    let mut by_worker: BTreeMap<String, Vec<Correction>> = BTreeMap::new();
-    for c in corrections {
-        by_worker.entry(c.worker_id.clone()).or_default().push(c);
-    }
-    let mut groups: BTreeMap<String, Vec<SpendRow>> = BTreeMap::new();
-    for entry in &entries {
-        let corrs = by_worker.remove(&entry.worker_id).unwrap_or_default();
-        let row = worker_row(entry, &corrs)?;
-        groups
-            .entry(group_key(entry, query.group_by))
-            .or_default()
-            .push(row);
-    }
-    let mut rows: Vec<SpendRow> = groups
-        .into_iter()
-        .map(|(name, list)| sum_rows(name, &list))
-        .collect::<ServerResult<Vec<_>>>()?;
+    let mut rows = collect_grouped_rows(services, caller, &first_day, &last_day, query.group_by)?;
     if !matches!(query.group_by, SpendGroup::Day | SpendGroup::Month) {
         rows.sort_by(|a, b| {
             (b.cost_nano_usd, i64::from(b.reserved_nano_usd))
@@ -174,6 +181,63 @@ fn build_spend_report(
         this_month,
         limits_left: left,
     })
+}
+
+fn collect_grouped_rows(
+    services: &Services,
+    caller: &Caller,
+    first_day: &str,
+    last_day: &str,
+    group_by: SpendGroup,
+) -> ServerResult<Vec<SpendRow>> {
+    let (mut entries, corrections) =
+        collect_all(services, first_day, last_day, caller.project_id())?;
+    let mut by_worker: BTreeMap<String, Vec<Correction>> = BTreeMap::new();
+    for c in corrections {
+        by_worker.entry(c.worker_id.clone()).or_default().push(c);
+    }
+    for list in by_worker.values_mut() {
+        list.sort_by_key(|c| c.number);
+    }
+    let known: std::collections::BTreeSet<String> =
+        entries.iter().map(|e| e.worker_id.clone()).collect();
+    for wid in by_worker.keys() {
+        if !known.contains(wid)
+            && let Some(entry) = services.state.read_ledger_entry(wid)?
+            && caller
+                .project_id()
+                .is_none_or(|pid| pid == entry.project_id)
+        {
+            entries.push(entry);
+        }
+    }
+    let mut groups: BTreeMap<String, Vec<SpendRow>> = BTreeMap::new();
+    for entry in &entries {
+        let corrs = by_worker.remove(&entry.worker_id).unwrap_or_default();
+        let row = worker_row(entry, &corrs)?;
+        groups
+            .entry(group_key(entry, group_by))
+            .or_default()
+            .push(row);
+    }
+    if !by_worker.is_empty() {
+        return Err(crate::error::ServerError::StoreUnavailable(
+            "corrections without a ledger entry".into(),
+        ));
+    }
+    groups
+        .into_iter()
+        .map(|(name, list)| sum_rows(name, &list))
+        .collect()
+}
+
+pub(crate) fn collect_all_workers(
+    services: &Services,
+    first_day: &str,
+    last_day: &str,
+    project_id: Option<&str>,
+) -> ServerResult<(Vec<LedgerEntry>, Vec<Correction>)> {
+    collect_all(services, first_day, last_day, project_id)
 }
 
 fn collect_all(
@@ -252,6 +316,54 @@ fn non_neg_count(value: i64) -> ServerResult<Count> {
     Count::try_from(value.max(0)).map_err(|_| overflow_err())
 }
 
+fn worker_real_time(
+    entry: &LedgerEntry,
+    corrs: &[Correction],
+) -> Option<(brender_core::models::UtcTime, brender_core::models::UtcTime)> {
+    for corr in corrs.iter().rev() {
+        if let (Some(start), Some(end)) = (corr.started_at, corr.ended_at) {
+            return Some((start, end));
+        }
+    }
+    entry.started_at.zip(entry.ended_at)
+}
+
+fn phase_share_nano_usd(
+    entry: &LedgerEntry,
+    corrs: &[Correction],
+    total: i64,
+    phase_ms: brender_core::models::Milliseconds,
+) -> ServerResult<NanoUsd> {
+    let phase_i64 = i64::from(phase_ms);
+    if entry.money != MoneyState::Settled || phase_i64 <= 0 || total <= 0 {
+        return Ok(NanoUsd::default());
+    }
+    let Some((started_at, ended_at)) = worker_real_time(entry, corrs) else {
+        return Ok(NanoUsd::default());
+    };
+    let diff_us = i128::from(ended_at.as_microsecond())
+        .checked_sub(i128::from(started_at.as_microsecond()))
+        .ok_or_else(overflow_err)?;
+    if diff_us <= 0 {
+        return Ok(NanoUsd::default());
+    }
+    let real_ms = diff_us.checked_add(999).ok_or_else(overflow_err)? / 1000;
+    let p = &entry.phases;
+    let reported_ms = i128::from(i64::from(p.starting_ms))
+        .checked_add(i128::from(i64::from(p.loading_ms)))
+        .and_then(|v| v.checked_add(i128::from(i64::from(p.rendering_ms))))
+        .and_then(|v| v.checked_add(i128::from(i64::from(p.uploading_ms))))
+        .and_then(|v| v.checked_add(i128::from(i64::from(p.idle_ms))))
+        .ok_or_else(overflow_err)?;
+    let denom = real_ms.max(reported_ms);
+    let share = i128::from(total)
+        .checked_mul(i128::from(phase_i64))
+        .ok_or_else(overflow_err)?
+        / denom;
+    let share_i64 = i64::try_from(share).map_err(|_| overflow_err())?;
+    non_neg_nano(share_i64)
+}
+
 fn worker_row(entry: &LedgerEntry, corrs: &[Correction]) -> ServerResult<SpendRow> {
     let mut cost = entry.cost.unwrap_or_default();
     for c in corrs {
@@ -294,15 +406,20 @@ fn worker_row(entry: &LedgerEntry, corrs: &[Correction]) -> ServerResult<SpendRo
         workers: non_neg_count(1)?,
         frames_done: non_neg_count(done)?,
         frames_lost: non_neg_count(failed)?,
-        starting_nano_usd: NanoUsd::default(),
-        loading_nano_usd: NanoUsd::default(),
-        idle_nano_usd: NanoUsd::default(),
+        starting_nano_usd: phase_share_nano_usd(entry, corrs, total, entry.phases.starting_ms)?,
+        loading_nano_usd: phase_share_nano_usd(entry, corrs, total, entry.phases.loading_ms)?,
+        idle_nano_usd: phase_share_nano_usd(entry, corrs, total, entry.phases.idle_ms)?,
         lost_work_nano_usd: if lost {
             non_neg_nano(total)?
         } else {
             NanoUsd::default()
         },
-        rendering_nano_usd: Some(NanoUsd::default()),
+        rendering_nano_usd: Some(phase_share_nano_usd(
+            entry,
+            corrs,
+            total,
+            entry.phases.rendering_ms,
+        )?),
     })
 }
 
@@ -310,6 +427,7 @@ fn sum_rows(group: String, rows: &[SpendRow]) -> ServerResult<SpendRow> {
     let (mut cost, mut render, mut gpu, mut cpu, mut mem) = (0i64, 0i64, 0i64, 0i64, 0i64);
     let (mut res, mut unc, mut wrk, mut done, mut lost, mut lw) =
         (0i64, 0i64, 0i64, 0i64, 0i64, 0i64);
+    let (mut start, mut load, mut idle, mut rend) = (0i64, 0i64, 0i64, 0i64);
     for r in rows {
         cost = checked_add(cost, r.cost_nano_usd)?;
         render = checked_add(render, r.render_cost_nano_usd)?;
@@ -321,7 +439,11 @@ fn sum_rows(group: String, rows: &[SpendRow]) -> ServerResult<SpendRow> {
         wrk = checked_add(wrk, i64::from(r.workers))?;
         done = checked_add(done, i64::from(r.frames_done))?;
         lost = checked_add(lost, i64::from(r.frames_lost))?;
+        start = checked_add(start, i64::from(r.starting_nano_usd))?;
+        load = checked_add(load, i64::from(r.loading_nano_usd))?;
+        idle = checked_add(idle, i64::from(r.idle_nano_usd))?;
         lw = checked_add(lw, i64::from(r.lost_work_nano_usd))?;
+        rend = checked_add(rend, i64::from(r.rendering_nano_usd.unwrap_or_default()))?;
     }
     Ok(SpendRow {
         group,
@@ -335,11 +457,11 @@ fn sum_rows(group: String, rows: &[SpendRow]) -> ServerResult<SpendRow> {
         workers: non_neg_count(wrk)?,
         frames_done: non_neg_count(done)?,
         frames_lost: non_neg_count(lost)?,
-        starting_nano_usd: NanoUsd::default(),
-        loading_nano_usd: NanoUsd::default(),
-        idle_nano_usd: NanoUsd::default(),
+        starting_nano_usd: non_neg_nano(start)?,
+        loading_nano_usd: non_neg_nano(load)?,
+        idle_nano_usd: non_neg_nano(idle)?,
         lost_work_nano_usd: non_neg_nano(lw)?,
-        rendering_nano_usd: Some(NanoUsd::default()),
+        rendering_nano_usd: Some(non_neg_nano(rend)?),
     })
 }
 

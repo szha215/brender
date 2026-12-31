@@ -25,7 +25,10 @@ pub async fn upload(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    if !services.blobs.allows("PUT", &key, &query, services.now()) {
+    let Some(local) = services.blobs.as_local() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !local.allows("PUT", &key, &query, services.now()) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let Some(md5) = query.get("md5").cloned() else {
@@ -41,7 +44,7 @@ pub async fn upload(
     let Some(size) = query.get("size").and_then(|s| s.parse::<u64>().ok()) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    match services.blobs.receive(key, size, md5, body).await {
+    match local.receive(key, size, md5, body).await {
         Ok(()) => StatusCode::OK.into_response(),
         Err(ReceiveError::WrongContent) => StatusCode::BAD_REQUEST.into_response(),
         Err(ReceiveError::AlreadyExists) => StatusCode::PRECONDITION_FAILED.into_response(),
@@ -71,7 +74,10 @@ pub async fn download(
     Query(query): Query<BTreeMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    if !services.blobs.allows("GET", &key, &query, services.now()) {
+    let Some(local) = services.blobs.as_local() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !local.allows("GET", &key, &query, services.now()) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let Some(generation) = query.get("generation").cloned() else {
@@ -79,7 +85,10 @@ pub async fn download(
     };
     let lookup_key = key.clone();
     let file_path = match services
-        .blocking(move |svc| svc.blobs.file_of(&lookup_key, &generation))
+        .blocking(move |svc| match svc.blobs.as_local() {
+            Some(local) => local.file_of(&lookup_key, &generation),
+            None => Ok(None),
+        })
         .await
     {
         Ok(Some(path)) => path,

@@ -508,9 +508,11 @@ impl Ec2Compute {
                 return Err(format!("without our tag: {}", inst.instance_id));
             }
             if inst.state == "terminated" {
-                machines.remove(&inst.instance_id);
-                shutting_down.remove(&inst.instance_id);
-                over.push(inst);
+                if self.to_machine(&inst, None).is_ok() {
+                    machines.remove(&inst.instance_id);
+                    shutting_down.remove(&inst.instance_id);
+                    over.push(inst);
+                }
                 continue;
             }
             if matches!(inst.state.as_str(), "stopping" | "stopped")
@@ -943,7 +945,7 @@ struct Ec2Instance {
     instance_id: String,
     instance_type: String,
     state: String,
-    launch_time: Option<UtcTime>,
+    launch_time: Option<String>,
     state_reason_code: String,
     transition_reason: String,
     client_token: String,
@@ -984,13 +986,10 @@ fn parse_instance_node(item: &XmlNode) -> Result<Ec2Instance, Ec2Error> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| Ec2Error::transport("MissingInstanceState"))?
         .to_owned();
-    let launch_time = match item.child_text("launchTime").filter(|s| !s.is_empty()) {
-        Some(raw) => Some(
-            raw.parse::<UtcTime>()
-                .map_err(|_| Ec2Error::transport("InvalidLaunchTime"))?,
-        ),
-        None => None,
-    };
+    let launch_time = item
+        .child_text("launchTime")
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     let state_reason_code = item
         .child("stateReason")
         .and_then(|r| r.child_text("code"))
@@ -1027,7 +1026,12 @@ fn instance_to_machine(
     fallback_worker: Option<&WorkerId>,
     fallback_pool: &str,
 ) -> Result<Machine, &'static str> {
-    let launched = inst.launch_time.ok_or("missing LaunchTime")?;
+    let launched = inst
+        .launch_time
+        .as_deref()
+        .ok_or("missing LaunchTime")?
+        .parse::<UtcTime>()
+        .map_err(|_| "invalid LaunchTime")?;
     let mut times = ProviderTimes::new();
     times.insert("LaunchTime".into(), launched);
     let never_ran = NEVER_RAN_CODES.contains(&inst.state_reason_code.as_str());

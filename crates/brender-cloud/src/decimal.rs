@@ -115,6 +115,35 @@ impl FixedDecimal {
         }
     }
 
+    #[must_use]
+    pub fn ratio_to_nano_usd(&self, per_usd: &Self) -> Option<i64> {
+        if per_usd.limbs.is_empty() || per_usd.negative {
+            return None;
+        }
+        if self.limbs.is_empty() {
+            return Some(0);
+        }
+        let mut numer = Vec::with_capacity(self.limbs.len() + 1);
+        numer.push(0u32);
+        numer.extend_from_slice(&self.limbs);
+        let (quot, rem) = div_mod_limbs(&numer, &per_usd.limbs)?;
+        let mut val = limbs_to_u128(&quot)?;
+        let twice_rem = add_limbs(&rem, &rem);
+        let round_up = match cmp_limbs(&twice_rem, &per_usd.limbs) {
+            Ordering::Greater => true,
+            Ordering::Equal => val % 2 == 1,
+            Ordering::Less => false,
+        };
+        if round_up {
+            val = val.checked_add(1)?;
+        }
+        if self.negative {
+            i64::try_from(val).ok().and_then(i64::checked_neg)
+        } else {
+            i64::try_from(val).ok()
+        }
+    }
+
     fn normalize(&mut self) {
         while self.limbs.last() == Some(&0) {
             self.limbs.pop();
@@ -296,4 +325,87 @@ fn sub_limbs(a: &[u32], b: &[u32]) -> Vec<u32> {
         out.push(u32::try_from(diff).unwrap_or(0));
     }
     out
+}
+
+fn limbs_to_u128(limbs: &[u32]) -> Option<u128> {
+    let mut acc = 0u128;
+    for &limb in limbs.iter().rev() {
+        acc = acc
+            .checked_mul(u128::from(BASE))?
+            .checked_add(u128::from(limb))?;
+    }
+    Some(acc)
+}
+
+fn mul_limb_scalar(a: &[u32], k: u64) -> Vec<u32> {
+    if k == 0 || a.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(a.len() + 1);
+    let mut carry = 0u64;
+    for &limb in a {
+        let prod = u64::from(limb) * k + carry;
+        out.push(u32::try_from(prod % BASE).unwrap_or(0));
+        carry = prod / BASE;
+    }
+    if carry > 0 {
+        out.push(u32::try_from(carry).unwrap_or(0));
+    }
+    out
+}
+
+fn div_mod_limbs(numer: &[u32], denom: &[u32]) -> Option<(Vec<u32>, Vec<u32>)> {
+    if denom.is_empty() {
+        return None;
+    }
+    let mut rem: Vec<u32> = Vec::new();
+    let mut quot = vec![0u32; numer.len()];
+    for idx in (0..numer.len()).rev() {
+        let limb = *numer.get(idx)?;
+        rem.insert(0, limb);
+        while rem.last() == Some(&0) {
+            rem.pop();
+        }
+        let digit = find_quot_limb(&rem, denom);
+        if digit > 0 {
+            let sub = mul_limb_scalar(denom, u64::from(digit));
+            rem = sub_limbs(&rem, &sub);
+            while rem.last() == Some(&0) {
+                rem.pop();
+            }
+        }
+        if let Some(slot) = quot.get_mut(idx) {
+            *slot = digit;
+        }
+    }
+    while quot.last() == Some(&0) {
+        quot.pop();
+    }
+    Some((quot, rem))
+}
+
+fn find_quot_limb(rem: &[u32], denom: &[u32]) -> u32 {
+    if cmp_limbs(rem, denom) == Ordering::Less {
+        return 0;
+    }
+    let mut lo = 1u64;
+    let mut hi = BASE - 1;
+    let mut best = 0u64;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let prod = mul_limb_scalar(denom, mid);
+        match cmp_limbs(&prod, rem) {
+            Ordering::Less | Ordering::Equal => {
+                best = mid;
+                lo = mid + 1;
+            }
+            Ordering::Greater => {
+                if mid == 0 {
+                    break;
+                }
+                hi = mid - 1;
+            }
+        }
+    }
+    u32::try_from(best).unwrap_or(0)
 }

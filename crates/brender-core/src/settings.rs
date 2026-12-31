@@ -4,7 +4,22 @@ use brender_protocol::types::{Gpu, KeyId, PoolId, Region, Sha256};
 pub use brender_protocol::worker::RendersOn;
 use jiff::tz::TimeZoneDatabase;
 use serde::{Deserialize, Deserializer, de::Error};
+use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub const ENVIRONMENT_PREFIX: &str = "BRENDER_SERVER_";
+pub const SETTINGS_FILE_ENV: &str = "BRENDER_SERVER_SETTINGS_FILE";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettingsError(pub String);
+
+impl std::fmt::Display for SettingsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SettingsError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -335,40 +350,185 @@ fn built_in_prices() -> Checked<Vec<PriceTable>> {
     Ok(vec![first, PriceTable { version: 2, pools }])
 }
 
+fn quote_toml_floats(text: &str) -> Result<String, toml::de::Error> {
+    #[derive(Deserialize)]
+    struct Amounts {
+        daily_limit_usd: Option<toml::Spanned<toml::Value>>,
+        monthly_limit_usd: Option<toml::Spanned<toml::Value>>,
+        bill_gap_usd: Option<toml::Spanned<toml::Value>>,
+        #[serde(default)]
+        pools: Vec<Hourly>,
+    }
+    #[derive(Deserialize)]
+    struct Hourly {
+        usd_per_hour: Option<toml::Spanned<toml::Value>>,
+    }
+    let amounts: Amounts = toml::from_str(text)?;
+    let mut spans: Vec<_> = [
+        amounts.daily_limit_usd,
+        amounts.monthly_limit_usd,
+        amounts.bill_gap_usd,
+    ]
+    .into_iter()
+    .chain(amounts.pools.into_iter().map(|p| p.usd_per_hour))
+    .flatten()
+    .filter(|a| a.get_ref().is_float())
+    .map(|a| a.span())
+    .collect();
+    spans.sort_by_key(|s| std::cmp::Reverse(s.start));
+    let mut exact = text.to_owned();
+    for span in spans {
+        if let Some(value) = text.get(span.clone()) {
+            exact.replace_range(span, &format!("'{}'", value.replace('_', "")));
+        }
+    }
+    Ok(exact)
+}
+
+fn is_json_env_field(field: &str) -> bool {
+    matches!(
+        field,
+        "pools" | "price_tables" | "aws_subnets" | "aws_security_group" | "aws_vcpus"
+    )
+}
+
+fn is_u64_env_field(field: &str) -> bool {
+    matches!(
+        field,
+        "render_time_limit_seconds"
+            | "minimum_time_limit_seconds"
+            | "render_allowance_seconds"
+            | "session_allowance_seconds"
+            | "forced_stop_seconds"
+            | "start_deadline_seconds"
+            | "lost_launch_seconds"
+            | "unknown_machine_seconds"
+            | "max_abandoned_launches"
+            | "image_hold_seconds"
+            | "launch_backoff_seconds"
+            | "launch_backoff_max_seconds"
+            | "lease_seconds"
+            | "heartbeat_seconds"
+            | "api_unreachable_seconds"
+            | "host_stale_seconds"
+            | "host_pickup_seconds"
+            | "chunk_frames"
+            | "max_frames_per_job"
+            | "max_open_work_per_pool"
+            | "frame_timeout_seconds"
+            | "max_frame_timeout_seconds"
+            | "max_charges_per_frame"
+            | "max_workers_without_frame"
+            | "yield_after_seconds"
+            | "minimum_work_for_another_worker_seconds"
+            | "session_minutes"
+            | "max_session_minutes"
+            | "session_idle_seconds"
+            | "command_timeout_seconds"
+            | "max_pending_commands"
+            | "max_request_bytes"
+            | "max_scene_bytes"
+            | "max_frame_bytes"
+            | "max_picture_bytes"
+            | "job_poll_ms"
+            | "session_poll_ms"
+            | "scene_url_seconds"
+            | "url_seconds"
+            | "tick_turn_seconds"
+            | "creating_grace_seconds"
+            | "leftovers_days"
+            | "frames_days"
+            | "saved_session_days"
+            | "scene_days"
+            | "marked_scene_days"
+            | "bill_final_after_days"
+            | "bill_gap_percent"
+            | "bill_max_scan_bytes"
+    )
+}
+
+fn parse_env_value(name: &str, field: &str, raw: &str) -> Result<JsonValue, SettingsError> {
+    if is_json_env_field(field) {
+        return serde_json::from_str(raw)
+            .map_err(|_| SettingsError(format!("{name} is not valid JSON")));
+    }
+    if is_u64_env_field(field) {
+        let num = raw
+            .parse::<u64>()
+            .map_err(|_| SettingsError(format!("{name} must be a non-negative integer")))?;
+        return Ok(JsonValue::Number(num.into()));
+    }
+    Ok(JsonValue::String(raw.to_owned()))
+}
+
 impl Settings {
     pub fn from_toml(text: &str) -> Result<Self, toml::de::Error> {
-        #[derive(Deserialize)]
-        struct Amounts {
-            daily_limit_usd: Option<toml::Spanned<toml::Value>>,
-            monthly_limit_usd: Option<toml::Spanned<toml::Value>>,
-            bill_gap_usd: Option<toml::Spanned<toml::Value>>,
-            #[serde(default)]
-            pools: Vec<Hourly>,
-        }
-        #[derive(Deserialize)]
-        struct Hourly {
-            usd_per_hour: Option<toml::Spanned<toml::Value>>,
-        }
-        let amounts: Amounts = toml::from_str(text)?;
-        let mut spans: Vec<_> = [
-            amounts.daily_limit_usd,
-            amounts.monthly_limit_usd,
-            amounts.bill_gap_usd,
-        ]
-        .into_iter()
-        .chain(amounts.pools.into_iter().map(|p| p.usd_per_hour))
-        .flatten()
-        .filter(|a| a.get_ref().is_float())
-        .map(|a| a.span())
-        .collect();
-        spans.sort_by_key(|s| std::cmp::Reverse(s.start));
-        let mut exact = text.to_owned();
-        for span in spans {
-            if let Some(value) = text.get(span.clone()) {
-                exact.replace_range(span, &format!("'{}'", value.replace('_', "")));
-            }
-        }
+        let exact = quote_toml_floats(text)?;
         toml::from_str(&exact)
+    }
+
+    pub fn from_env() -> Result<Self, SettingsError> {
+        let env: BTreeMap<String, String> = std::env::vars().collect();
+        let toml_base = match env.get(SETTINGS_FILE_ENV) {
+            Some(path) if !path.is_empty() => Some(
+                std::fs::read_to_string(path)
+                    .map_err(|_| SettingsError(format!("could not read {SETTINGS_FILE_ENV}")))?,
+            ),
+            _ => None,
+        };
+        Self::from_toml_and_env_map(toml_base.as_deref(), &env)
+    }
+
+    pub fn from_env_map<K, V, I>(env: I) -> Result<Self, SettingsError>
+    where
+        K: AsRef<str>,
+        V: AsRef<str>,
+        I: IntoIterator<Item = (K, V)>,
+    {
+        Self::from_toml_and_env_map(None, env)
+    }
+
+    pub fn from_toml_and_env_map<K, V, I>(
+        toml_base: Option<&str>,
+        env: I,
+    ) -> Result<Self, SettingsError>
+    where
+        K: AsRef<str>,
+        V: AsRef<str>,
+        I: IntoIterator<Item = (K, V)>,
+    {
+        let mut map = JsonMap::new();
+        if let Some(text) = toml_base {
+            let exact = quote_toml_floats(text)
+                .map_err(|e| SettingsError(format!("invalid TOML settings: {e}")))?;
+            let table: toml::Table = toml::from_str(&exact)
+                .map_err(|e| SettingsError(format!("invalid TOML settings: {e}")))?;
+            let JsonValue::Object(obj) = serde_json::to_value(table)
+                .map_err(|_| SettingsError("could not convert TOML settings".into()))?
+            else {
+                return Err(SettingsError("TOML settings must be a table".into()));
+            };
+            map = obj;
+        }
+        for (raw_name, raw_val) in env {
+            let name = raw_name.as_ref();
+            if name == SETTINGS_FILE_ENV {
+                continue;
+            }
+            let Some(suffix) = name.strip_prefix(ENVIRONMENT_PREFIX) else {
+                continue;
+            };
+            let field = suffix.to_ascii_lowercase();
+            let parsed = parse_env_value(name, &field, raw_val.as_ref())?;
+            map.insert(field, parsed);
+        }
+        let settings: Self = serde_json::from_value(JsonValue::Object(map)).map_err(|err| {
+            SettingsError(brender_protocol::redact::redact_text(&err.to_string()))
+        })?;
+        settings
+            .validate()
+            .map_err(|msg| SettingsError(msg.to_owned()))?;
+        Ok(settings)
     }
     #[must_use]
     pub fn pool(&self, id: &str) -> Option<&PoolSettings> {

@@ -10,13 +10,11 @@ publish = false
 brender-protocol = { path = "../brender-protocol", version = "0.1.0" }
 jiff = { version = "1", default-features = false, features = ["std", "serde", "tzdb-bundle-always"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = { version = "0.11", default-features = false }
 subtle = "2"
 toml = "1"
 url = "2"
-
-[dev-dependencies]
-serde_json = "1"
 
 [lints]
 workspace = true

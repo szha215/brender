@@ -182,6 +182,7 @@ async fn run(
         }
         ClientCommand::Pools => commands::pools::run(&connect()?.0).await,
         ClientCommand::Ps { watch } => return commands::ps::run(&connect()?.0, flags, watch).await,
+        ClientCommand::Spend(spend) => commands::spend::run(&connect()?.0, spend).await,
         ClientCommand::Admin(admin) => commands::admin::run(&connect()?.0, admin).await,
         ClientCommand::Scene(scene) => commands::scenes::run(&connect()?.0, scene).await,
         ClientCommand::Job(job) => {

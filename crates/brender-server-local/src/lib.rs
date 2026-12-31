@@ -6,14 +6,16 @@ use std::{
     time::Duration,
 };
 
-use brender_core::settings::Settings;
+use brender_core::settings::{BlobBackend, Settings, StateBackend};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
+pub mod actual;
 pub mod auth;
 pub mod bell;
 pub mod compression;
 pub mod driver;
+mod driver_cloud;
 pub mod error;
 pub mod localfs;
 pub mod money;
@@ -21,13 +23,16 @@ pub mod recent;
 pub mod routes;
 pub mod services;
 pub mod sqlite;
+pub mod store;
 pub mod submission;
 
 pub use error::{ApiError, ServerError, ServerResult};
 pub use routes::build_router;
-pub use services::Services;
+pub use services::{CloudParts, Services};
+pub use store::{BlobStore, ComputeKey, ComputeRegistry, StateStore};
 
 pub const DEFAULT_LOCAL_PORT: u16 = 8680;
+pub const DEFAULT_CLOUD_PORT: u16 = 8080;
 pub const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const TICK_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -39,23 +44,49 @@ pub fn set_private_umask() {
     }
 }
 
+#[must_use]
+pub fn is_cloud_mode(settings: &Settings, port_env: Option<&str>) -> bool {
+    let is_https = url::Url::parse(&settings.public_url).is_ok_and(|u| u.scheme() == "https");
+    settings.state_backend == StateBackend::Firestore
+        || settings.blob_backend == BlobBackend::Gcs
+        || (is_https && port_env.is_some_and(|p| !p.trim().is_empty()))
+}
+
 pub fn resolve_bind_addr(
     settings: &Settings,
     listen_override: Option<&str>,
 ) -> ServerResult<SocketAddr> {
+    resolve_bind_addr_for(settings, listen_override, None)
+}
+
+pub fn resolve_bind_addr_for(
+    settings: &Settings,
+    listen_override: Option<&str>,
+    port_env: Option<&str>,
+) -> ServerResult<SocketAddr> {
     let parsed = url::Url::parse(&settings.public_url)
         .map_err(|_| ServerError::Config("invalid public_url".into()))?;
     let is_https = parsed.scheme() == "https";
+    let cloud_mode = is_cloud_mode(settings, port_env);
     if let Some(raw) = listen_override {
         let addr: SocketAddr = raw
             .parse()
             .map_err(|_| ServerError::Config(format!("invalid listen address: {raw}")))?;
-        if !addr.ip().is_loopback() {
+        if !(addr.ip().is_loopback() || cloud_mode && is_https) {
             return Err(ServerError::Config(
                 "plain HTTP requires a loopback bind address".into(),
             ));
         }
         return Ok(addr);
+    }
+    if cloud_mode && is_https {
+        let port = match port_env.map(str::trim).filter(|p| !p.is_empty()) {
+            Some(raw) => raw
+                .parse::<u16>()
+                .map_err(|_| ServerError::Config(format!("invalid PORT value: {raw}")))?,
+            None => DEFAULT_CLOUD_PORT,
+        };
+        return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port));
     }
     let port = parsed
         .port()
@@ -123,7 +154,9 @@ pub async fn serve_with_shutdown_timeout(
     stop: CancellationToken,
     graceful_timeout: Duration,
 ) -> ServerResult<()> {
-    let mut ticker = spawn_ticker(services.clone(), stop.clone());
+    let mut ticker = services
+        .run_local_ticker
+        .then(|| spawn_ticker(services.clone(), stop.clone()));
     let svc_shutdown = services.shutdown.clone();
     let router = build_router(services);
     let server = std::future::IntoFuture::into_future(
@@ -148,11 +181,12 @@ pub async fn serve_with_shutdown_timeout(
         }
     };
     stop.cancel();
-    if tokio::time::timeout_at(deadline, &mut ticker)
-        .await
-        .is_err()
+    if let Some(ref mut handle) = ticker
+        && tokio::time::timeout_at(deadline, &mut *handle)
+            .await
+            .is_err()
     {
-        ticker.abort();
+        handle.abort();
     }
     result
 }
@@ -163,8 +197,10 @@ pub async fn run_server(
     listen_override: Option<&str>,
 ) -> ServerResult<Option<PathBuf>> {
     set_private_umask();
-    let addr = resolve_bind_addr(&settings, listen_override)?;
-    let (services, admin_key) = Services::open(settings, new)?;
+    let port_env = std::env::var("PORT").ok();
+    let cloud_mode = is_cloud_mode(&settings, port_env.as_deref());
+    let addr = resolve_bind_addr_for(&settings, listen_override, port_env.as_deref())?;
+    let (services, admin_key) = Services::open_async(settings, new, cloud_mode).await?;
     if let Some(ref key_path) = admin_key {
         eprintln!("first admin key written to {}", key_path.display());
     }

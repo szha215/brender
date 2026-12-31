@@ -9,7 +9,7 @@ use brender_core::{
     models::{
         ApiKey, BillDay, BillLine, Chunk, Command, Controls, Correction, Decision, HostState, Job,
         JobSpec, LedgerEntry, Outcome, PeriodTotals, Pool, Project, Record, Scene, Session,
-        UtcTime, Worker,
+        UtcTime, Work, Worker, WorkerState,
     },
     scheduler::Snapshot,
     settings::{Backend, Settings},
@@ -378,16 +378,17 @@ impl SqliteState {
                     hosts.push(host);
                 }
             }
-            let jobs: Vec<Job> = tx.select_open()?;
+            let mut jobs: Vec<Job> = tx.select_open()?;
             let mut specs = Vec::with_capacity(jobs.len());
             for job in &jobs {
                 if let Some(spec) = tx.get::<JobSpec>(&job.job_id)? {
                     specs.push(spec);
                 }
             }
-            let sessions: Vec<Session> = tx.select_open()?;
-            let workers: Vec<Worker> = tx.select_open()?;
+            let mut sessions: Vec<Session> = tx.select_open()?;
+            let mut workers: Vec<Worker> = tx.select_open()?;
             let chunks: Vec<Chunk> = tx.select_open()?;
+            load_extra_snapshot_records(tx, &pools, &mut workers, &mut jobs, &mut sessions)?;
             Ok(Snapshot {
                 controls,
                 day,
@@ -460,6 +461,52 @@ impl SqliteState {
         })?;
         Ok(finish_page(items, limit, make_token))
     }
+}
+
+fn load_extra_snapshot_records(
+    tx: &Tx<'_>,
+    pools: &[Pool],
+    workers: &mut Vec<Worker>,
+    jobs: &mut Vec<Job>,
+    sessions: &mut Vec<Session>,
+) -> ServerResult<()> {
+    let known_workers: BTreeSet<String> = workers.iter().map(|w| w.worker_id.clone()).collect();
+    let to_confirm: BTreeSet<&str> = pools
+        .iter()
+        .flat_map(|p| p.to_confirm.iter().map(String::as_str))
+        .filter(|id| !known_workers.contains(*id))
+        .collect();
+    for id in to_confirm {
+        if let Some(worker) = tx.get::<Worker>(id)? {
+            workers.push(worker);
+        }
+    }
+    let known_jobs: BTreeSet<String> = jobs.iter().map(|j| j.job_id.clone()).collect();
+    let known_sessions: BTreeSet<String> = sessions.iter().map(|s| s.session_id.clone()).collect();
+    let mut missing_jobs = BTreeSet::new();
+    let mut missing_sessions = BTreeSet::new();
+    for w in workers.iter().filter(|w| w.state != WorkerState::Settled) {
+        match &w.work {
+            Work::Job(id) if !known_jobs.contains(id) => {
+                missing_jobs.insert(id.clone());
+            }
+            Work::Session(id) if !known_sessions.contains(id) => {
+                missing_sessions.insert(id.clone());
+            }
+            _ => {}
+        }
+    }
+    for id in missing_jobs {
+        if let Some(job) = tx.get::<Job>(&id)? {
+            jobs.push(job);
+        }
+    }
+    for id in missing_sessions {
+        if let Some(session) = tx.get::<Session>(&id)? {
+            sessions.push(session);
+        }
+    }
+    Ok(())
 }
 
 fn finish_page<R>(mut items: Vec<R>, limit: usize, make_token: impl Fn(&R) -> String) -> Page<R> {

@@ -778,6 +778,28 @@ fn terminated_without_launch_time_xml() -> &'static str {
      </instancesSet></item></reservationSet></DescribeInstancesResponse>"
 }
 
+fn malformed_duplicate_terminated_xml() -> &'static str {
+    "<DescribeInstancesResponse><reservationSet><item><instancesSet>\
+     <item><instanceId>i-live</instanceId><instanceType>g5.xlarge</instanceType>\
+     <launchTime>2026-12-30T10:00:00Z</launchTime>\
+     <instanceState><name>running</name></instanceState>\
+     <tagSet><item><key>brender-deployment</key><value>demo</value></item></tagSet></item>\
+     <item><instanceId>i-live</instanceId><instanceType>g5.xlarge</instanceType>\
+     <instanceState><name>terminated</name></instanceState>\
+     <tagSet><item><key>brender-deployment</key><value>demo</value></item></tagSet></item>\
+     </instancesSet></item></reservationSet></DescribeInstancesResponse>"
+}
+
+fn invalid_launch_time_xml() -> &'static str {
+    "<DescribeInstancesResponse><reservationSet><item><instancesSet>\
+     <item><instanceId>i-bad-ts</instanceId><instanceType>g5.xlarge</instanceType>\
+     <launchTime>not-a-timestamp</launchTime>\
+     <instanceState><name>running</name></instanceState>\
+     <tagSet><item><key>brender-deployment</key><value>demo</value></item>\
+     <item><key>brender-worker</key><value>wrk-aaaaaaaaaaaaaaaaaaaa</value></item></tagSet></item>\
+     </instancesSet></item></reservationSet></DescribeInstancesResponse>"
+}
+
 #[derive(Clone)]
 struct Round3Mock {
     mode: Arc<Mutex<String>>,
@@ -796,6 +818,8 @@ async fn handle_round3_ec2(State(st): State<Round3Mock>, body: String) -> (Statu
     match current.as_str() {
         "partial_res" => (StatusCode::OK, partial_reservation_xml().into()),
         "term_no_launch" => (StatusCode::OK, terminated_without_launch_time_xml().into()),
+        "dup_term_no_launch" => (StatusCode::OK, malformed_duplicate_terminated_xml().into()),
+        "bad_launch_ts" => (StatusCode::OK, invalid_launch_time_xml().into()),
         "dup_attr" => (
             StatusCode::OK,
             "<DescribeInstancesResponse a=\"1\" a=\"2\"><reservationSet/></DescribeInstancesResponse>"
@@ -863,6 +887,7 @@ async fn ec2_preserves_partial_reservations_skips_terminated_without_launch_and_
     *state.mode.lock().await = "term_no_launch".into();
     let listing = compute.list_active().await.map_err(|e| format!("{e:?}"))?;
     assert_eq!(listing.machines.len(), 1);
+    assert_malformed_launch_time_cases(&state, &compute, &w).await?;
 
     *state.mode.lock().await = "cancel_p2".into();
     compute.cancel("i-run").await;
@@ -877,6 +902,33 @@ async fn ec2_preserves_partial_reservations_skips_terminated_without_launch_and_
     assert!(matches!(
         compute.list_active().await,
         Err(ListError::CouldNotLook(msg)) if msg.contains("XmlParseError")
+    ));
+    Ok(())
+}
+
+async fn assert_malformed_launch_time_cases(
+    state: &Round3Mock,
+    compute: &Ec2Compute,
+    w: &WorkerId,
+) -> TestResult {
+    *state.mode.lock().await = "dup_term_no_launch".into();
+    let listing = compute.list_active().await.map_err(|e| format!("{e:?}"))?;
+    assert_eq!(listing.machines.len(), 1);
+    assert_eq!(
+        listing
+            .machines
+            .first()
+            .map(brender_cloud::ports::Machine::execution_id),
+        Some("i-live")
+    );
+
+    *state.mode.lock().await = "bad_launch_ts".into();
+    assert!(matches!(
+        compute.find(w).await,
+        ComputeLookup::CouldNotLook {
+            reason,
+            saw_a_machine: true,
+        } if reason == "incomplete list: ValueError"
     ));
     Ok(())
 }

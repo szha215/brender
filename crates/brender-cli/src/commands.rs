@@ -27,6 +27,7 @@ pub mod ps;
 pub mod scenes;
 pub mod server;
 pub mod sessions;
+pub mod spend;
 
 const WAIT_BUDGET: Duration = Duration::from_hours(24);
 

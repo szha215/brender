@@ -26,27 +26,10 @@ use crate::{
 };
 
 pub async fn run_server_cmd(args: ServerArgs) -> ExitCode {
-    let Some(settings_path) = args
-        .settings
-        .or_else(|| env::var_os("BRENDER_SETTINGS_FILE").map(PathBuf::from))
-    else {
-        diagnostic("brender server: pass --settings <FILE> or set BRENDER_SETTINGS_FILE");
-        return Exit::Usage.into();
-    };
-    let text = match fs::read_to_string(&settings_path) {
-        Ok(text) => text,
-        Err(err) => {
-            diagnostic(&format!(
-                "brender server: could not read {}: {err}",
-                settings_path.display()
-            ));
-            return Exit::Usage.into();
-        }
-    };
-    let settings = match Settings::from_toml(&text) {
+    let settings = match load_server_settings(args.settings) {
         Ok(settings) => settings,
-        Err(err) => {
-            diagnostic(&format!("brender server: invalid settings: {err}"));
+        Err(msg) => {
+            diagnostic(&format!("brender server: {msg}"));
             return Exit::Usage.into();
         }
     };
@@ -57,6 +40,27 @@ pub async fn run_server_cmd(args: ServerArgs) -> ExitCode {
             Exit::Failed.into()
         }
     }
+}
+
+fn load_server_settings(explicit_file: Option<PathBuf>) -> std::result::Result<Settings, String> {
+    if let Some(settings_path) = explicit_file.or_else(|| {
+        env::var_os("BRENDER_SETTINGS_FILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }) {
+        let text = fs::read_to_string(&settings_path)
+            .map_err(|err| format!("could not read {}: {err}", settings_path.display()))?;
+        return Settings::from_toml(&text).map_err(|err| format!("invalid settings: {err}"));
+    }
+    let has_env = env::var_os("BRENDER_SERVER_PUBLIC_URL").is_some_and(|v| !v.is_empty())
+        || env::var_os("BRENDER_SERVER_SETTINGS_FILE").is_some_and(|v| !v.is_empty());
+    if has_env {
+        return Settings::from_env().map_err(|err| format!("invalid settings: {err}"));
+    }
+    Err(
+        "pass --settings <FILE>, set BRENDER_SETTINGS_FILE, or set BRENDER_SERVER_PUBLIC_URL"
+            .into(),
+    )
 }
 
 pub async fn run_up_cmd(args: UpArgs) -> ExitCode {

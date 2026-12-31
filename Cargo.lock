@@ -274,9 +274,11 @@ dependencies = [
 name = "brender-server-local"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "axum",
  "base64",
  "brender-client",
+ "brender-cloud",
  "brender-core",
  "brender-host",
  "brender-protocol",

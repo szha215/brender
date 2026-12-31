@@ -228,3 +228,5 @@ mod hosts;
 mod money;
 #[path = "core/operations.rs"]
 mod operations;
+#[path = "core/settings_env.rs"]
+mod settings_env;

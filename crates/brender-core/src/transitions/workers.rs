@@ -283,6 +283,7 @@ pub fn decide_reserve_worker(
         ],
     )
 }
+#[derive(Clone)]
 pub enum LaunchResult {
     Unclear,
     Accepted(String),

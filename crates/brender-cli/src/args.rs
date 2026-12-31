@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use brender_client::Overwrite;
 use brender_protocol::{
-    client::Provider,
+    client::{Provider, SpendGroup},
     types::{
         Camera, Dimension, Gpu, JobId, KeyId, Label, NanoUsd, OperationId, PoolId, Positive,
         ProjectId, Region, Samples, SessionId, Sha256,
@@ -50,7 +50,7 @@ pub struct Output {
 pub enum Command {
     #[command(about = "Serve MCP over stdin and stdout", defer(mcp_help))]
     Mcp,
-    #[command(about = "Run the local SQLite render service API")]
+    #[command(about = "Run the render service API (local SQLite or cloud Firestore/GCS)")]
     Server(ServerArgs),
     #[command(about = "Bootstrap and run a ready-to-use local render server")]
     Up(UpArgs),
@@ -155,6 +155,8 @@ pub enum ClientCommand {
         #[arg(long, help = "Skip network checks")]
         offline: bool,
     },
+    #[command(about = "Show spend totals, ledger lines, or actual bill reconciliation")]
+    Spend(Spend),
     #[command(about = "Create a private brender.toml and show MCP configuration")]
     Init(Init),
     #[command(flatten)]
@@ -165,6 +167,100 @@ pub enum ClientCommand {
     Scene(Scene),
     #[command(subcommand, about = "Work with an interactive Blender session")]
     Session(Session),
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum SpendGroupArg {
+    Day,
+    Month,
+    Project,
+    Job,
+    Session,
+    Label,
+    Pool,
+    Gpu,
+}
+
+impl From<SpendGroupArg> for SpendGroup {
+    fn from(value: SpendGroupArg) -> Self {
+        match value {
+            SpendGroupArg::Day => Self::Day,
+            SpendGroupArg::Month => Self::Month,
+            SpendGroupArg::Project => Self::Project,
+            SpendGroupArg::Job => Self::Job,
+            SpendGroupArg::Session => Self::Session,
+            SpendGroupArg::Label => Self::Label,
+            SpendGroupArg::Pool => Self::Pool,
+            SpendGroupArg::Gpu => Self::Gpu,
+        }
+    }
+}
+
+#[derive(Args)]
+pub struct Spend {
+    #[arg(
+        long = "from",
+        value_name = "YYYY-MM-DD",
+        value_parser = parse_day,
+        help = "First day to include"
+    )]
+    pub first_day: Option<String>,
+    #[arg(
+        long = "to",
+        value_name = "YYYY-MM-DD",
+        value_parser = parse_day,
+        help = "Last day to include"
+    )]
+    pub last_day: Option<String>,
+    #[arg(
+        long,
+        value_enum,
+        conflicts_with_all = ["lines", "actual"],
+        help = "Group spend totals (day, month, project, job, session, label, pool, or gpu)"
+    )]
+    pub by: Option<SpendGroupArg>,
+    #[arg(
+        long,
+        conflicts_with = "actual",
+        help = "Show raw ledger entries and corrections"
+    )]
+    pub lines: bool,
+    #[arg(
+        long,
+        help = "Compare ledger against the actual provider bill (requires admin key)"
+    )]
+    pub actual: bool,
+}
+
+fn parse_day(text: &str) -> Result<String, &'static str> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 10 || bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
+        return Err("expected YYYY-MM-DD");
+    }
+    let year_s = text.get(..4).ok_or("expected YYYY-MM-DD")?;
+    let month_s = text.get(5..7).ok_or("expected YYYY-MM-DD")?;
+    let day_s = text.get(8..10).ok_or("expected YYYY-MM-DD")?;
+    if !year_s.bytes().all(|b| b.is_ascii_digit())
+        || !month_s.bytes().all(|b| b.is_ascii_digit())
+        || !day_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("expected YYYY-MM-DD");
+    }
+    let year: u32 = year_s.parse().map_err(|_| "expected YYYY-MM-DD")?;
+    let month: u32 = month_s.parse().map_err(|_| "expected YYYY-MM-DD")?;
+    let day: u32 = day_s.parse().map_err(|_| "expected YYYY-MM-DD")?;
+    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return Err("invalid month in YYYY-MM-DD"),
+    };
+    if !(1..=max_day).contains(&day) {
+        return Err("invalid day in YYYY-MM-DD");
+    }
+    Ok(text.to_owned())
 }
 
 #[derive(Args)]

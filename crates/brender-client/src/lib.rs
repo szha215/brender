@@ -10,6 +10,7 @@ mod fleet;
 mod jobs;
 mod pools;
 mod sessions;
+mod spend;
 mod target;
 pub mod workflow;
 pub use workflow::{

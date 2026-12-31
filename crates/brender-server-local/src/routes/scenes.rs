@@ -6,7 +6,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header::CONTENT_ENCODING},
 };
-use brender_core::models::{Refusal, Scene, SceneState, Scope};
+use brender_core::models::{Outcome, Refusal, Scene, SceneState, Scope, UtcTime};
 use brender_protocol::{
     MAX_SCENE_CHUNK_BYTES,
     client::{
@@ -174,9 +174,41 @@ pub async fn plan_scene_chunks(
     }
     let sha = req.sha256.clone();
     let chunks = req.chunks;
-    let answer = services
+    if let Some(status) =
+        existing_ready_scene(&services, &caller.project_id, sha.as_ref(), size).await?
+    {
+        return Ok(Json(SceneChunkPlanAnswer {
+            status,
+            sha256: sha,
+            missing: Vec::new(),
+        }));
+    }
+    let missing = if services.blobs.is_gcs() {
+        find_missing_gcs_chunks(&services, &caller.project_id, chunks).await?
+    } else {
+        let project_id = caller.project_id;
+        services
+            .blocking(move |svc| find_missing_local_chunks(&svc, &project_id, chunks))
+            .await?
+    };
+    Ok(Json(SceneChunkPlanAnswer {
+        status: SceneState::Uploading,
+        sha256: sha,
+        missing,
+    }))
+}
+
+async fn existing_ready_scene(
+    services: &Services,
+    project_id: &str,
+    sha256: &str,
+    size: u64,
+) -> ServerResult<Option<SceneState>> {
+    let project_id = project_id.to_owned();
+    let sha256 = sha256.to_owned();
+    services
         .blocking(move |svc| {
-            if let Some(scene) = svc.state.read_scene(&caller.project_id, sha.as_ref())?
+            if let Some(scene) = svc.state.read_scene(&project_id, &sha256)?
                 && matches!(scene.state, SceneState::Ready | SceneState::Marked)
             {
                 if scene.size != size {
@@ -186,31 +218,50 @@ pub async fn plan_scene_chunks(
                     )
                     .into());
                 }
-                return Ok(SceneChunkPlanAnswer {
-                    status: scene.state,
-                    sha256: sha,
-                    missing: Vec::new(),
-                });
+                return Ok(Some(scene.state));
             }
-            let mut seen = HashSet::new();
-            let mut missing = Vec::new();
-            for chunk in chunks {
-                if seen.insert(chunk.sha256.clone())
-                    && !svc
-                        .blobs
-                        .has_chunk(&caller.project_id, chunk.sha256.as_ref())?
-                {
-                    missing.push(chunk.sha256);
-                }
-            }
-            Ok(SceneChunkPlanAnswer {
-                status: SceneState::Uploading,
-                sha256: sha,
-                missing,
-            })
+            Ok(None)
         })
-        .await?;
-    Ok(Json(answer))
+        .await
+}
+
+async fn find_missing_gcs_chunks(
+    services: &Services,
+    project_id: &str,
+    chunks: Vec<brender_protocol::client::SceneChunkRef>,
+) -> ServerResult<Vec<Sha256>> {
+    let mut seen = HashSet::new();
+    let mut missing = Vec::new();
+    for chunk in chunks {
+        if seen.insert(chunk.sha256.clone())
+            && !services
+                .blobs
+                .has_chunk_async(project_id, chunk.sha256.as_ref())
+                .await?
+        {
+            missing.push(chunk.sha256);
+        }
+    }
+    Ok(missing)
+}
+
+fn find_missing_local_chunks(
+    services: &Services,
+    project_id: &str,
+    chunks: Vec<brender_protocol::client::SceneChunkRef>,
+) -> ServerResult<Vec<Sha256>> {
+    let mut seen = HashSet::new();
+    let mut missing = Vec::new();
+    for chunk in chunks {
+        if seen.insert(chunk.sha256.clone())
+            && !services
+                .blobs
+                .has_chunk(project_id, chunk.sha256.as_ref())?
+        {
+            missing.push(chunk.sha256);
+        }
+    }
+    Ok(missing)
 }
 
 fn single_content_encoding(headers: &HeaderMap) -> ServerResult<Option<&str>> {
@@ -266,12 +317,19 @@ pub async fn upload_scene_chunk(
     if decoded.is_empty() || hex_lower(&Sha256Hasher::digest(&decoded)) != chunk_sha.as_ref() {
         return Err(ApiError::invalid_request("chunk sha256 mismatch").into());
     }
-    services
-        .blocking(move |svc| {
-            svc.blobs
-                .write_chunk(&caller.project_id, chunk_sha.as_ref(), &decoded)
-        })
-        .await?;
+    if services.blobs.is_gcs() {
+        services
+            .blobs
+            .write_chunk_async(&caller.project_id, chunk_sha.as_ref(), &decoded)
+            .await?;
+    } else {
+        services
+            .blocking(move |svc| {
+                svc.blobs
+                    .write_chunk(&caller.project_id, chunk_sha.as_ref(), &decoded)
+            })
+            .await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -290,11 +348,21 @@ pub async fn commit_scene_chunks(
     }
     let sha = req.sha256.clone();
     let chunks: Vec<String> = req.chunks.into_iter().map(|c| c.to_string()).collect();
-    let state = services
-        .blocking(move |svc| {
-            finish_chunked_scene(&svc, &caller.project_id, sha.as_ref(), size, &chunks)
-        })
-        .await?;
+    let state = if let Some(ready) =
+        existing_ready_scene(&services, &caller.project_id, sha.as_ref(), size).await?
+    {
+        ready
+    } else if services.blobs.is_gcs() {
+        finish_gcs_chunked_scene(&services, &caller.project_id, sha.as_ref(), size, &chunks).await?
+    } else {
+        let project_id = caller.project_id;
+        let sha_str = sha.to_string();
+        services
+            .blocking(move |svc| {
+                finish_local_chunked_scene(&svc, &project_id, &sha_str, size, &chunks)
+            })
+            .await?
+    };
     Ok(Json(SceneAnswer {
         sha256: req.sha256,
         state,
@@ -304,28 +372,16 @@ pub async fn commit_scene_chunks(
     }))
 }
 
-fn finish_chunked_scene(
+fn finish_local_chunked_scene(
     services: &Services,
     project_id: &str,
     sha256: &str,
     size: u64,
     chunks: &[String],
 ) -> ServerResult<SceneState> {
-    if let Some(existing) = services.state.read_scene(project_id, sha256)?
-        && matches!(existing.state, SceneState::Ready | SceneState::Marked)
-    {
-        if existing.size != size {
-            return Err(ApiError::refusal(
-                Refusal::Mismatch,
-                "scene size does not match stored scene",
-            )
-            .into());
-        }
-        return Ok(existing.state);
-    }
     let assembled = services
         .blobs
-        .assemble_chunks(project_id, chunks, sha256, size)?;
+        .assemble_local_chunks(project_id, chunks, sha256, size)?;
     let now = services.now();
     let mut name_bytes = [0u8; 16];
     fill_random(&mut name_bytes)?;
@@ -351,12 +407,104 @@ fn finish_chunked_scene(
     }
     let stored = services
         .blobs
-        .publish_assembled(assembled, &scene.upload_key)?;
+        .publish_local_assembled(assembled, &scene.upload_key)?;
     let confirmed = value_of(services.state.confirm_scene(
         project_id,
         sha256,
         stored,
         services.now(),
     )?)?;
+    Ok(confirmed.state)
+}
+
+async fn delete_gcs_orphan(services: &Services, key: &str) {
+    if let Err(err) = services.blobs.delete_gcs_async(key).await {
+        eprintln!(
+            "brender orphan GCS scene cleanup failed: {}",
+            brender_protocol::redact::redact_text(&err.to_string())
+        );
+    }
+}
+
+async fn start_gcs_scene_upload(
+    services: &Services,
+    scene: Scene,
+    now: UtcTime,
+) -> ServerResult<Scene> {
+    let upload_key = scene.upload_key.clone();
+    let start_res = services
+        .blocking(move |svc| svc.state.start_scene_upload(scene, now))
+        .await;
+    match start_res {
+        Ok(Outcome::Done { value, .. }) => Ok(value),
+        Ok(Outcome::Refused(detail)) => {
+            delete_gcs_orphan(services, &upload_key).await;
+            Err(detail.into())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn finish_gcs_chunked_scene(
+    services: &Services,
+    project_id: &str,
+    sha256: &str,
+    size: u64,
+    chunks: &[String],
+) -> ServerResult<SceneState> {
+    let now = services.now();
+    let mut name_bytes = [0u8; 16];
+    fill_random(&mut name_bytes)?;
+    let upload_key = format!(
+        "scenes/{project_id}/{sha256}/{}.blend",
+        hex_lower(&name_bytes)
+    );
+    let mut stored = services
+        .blobs
+        .assemble_gcs_chunks_async(project_id, chunks, sha256, size, &upload_key)
+        .await?;
+    let scene = Scene {
+        project_id: project_id.to_owned(),
+        sha256: sha256.to_owned(),
+        size: stored.size,
+        md5: stored.md5.clone(),
+        state: SceneState::Uploading,
+        upload_key: stored.key.clone(),
+        object: None,
+        created_at: now,
+        open_uses: 0,
+        cleanup_at: None,
+    };
+    let scene = start_gcs_scene_upload(services, scene, now).await?;
+    if matches!(scene.state, SceneState::Ready | SceneState::Marked) {
+        let references_different_key = scene
+            .object
+            .as_ref()
+            .is_some_and(|obj| obj.key != stored.key)
+            && scene.upload_key != stored.key;
+        if references_different_key {
+            delete_gcs_orphan(services, &stored.key).await;
+        }
+        return Ok(scene.state);
+    }
+    if scene.upload_key != stored.key {
+        let temp_key = stored.key;
+        let reassembled = services
+            .blobs
+            .assemble_gcs_chunks_async(project_id, chunks, sha256, size, &scene.upload_key)
+            .await;
+        delete_gcs_orphan(services, &temp_key).await;
+        stored = reassembled?;
+    }
+    let project_owned = project_id.to_owned();
+    let sha_owned = sha256.to_owned();
+    let confirmed = services
+        .blocking(move |svc| {
+            value_of(
+                svc.state
+                    .confirm_scene(&project_owned, &sha_owned, stored, svc.now())?,
+            )
+        })
+        .await?;
     Ok(confirmed.state)
 }
