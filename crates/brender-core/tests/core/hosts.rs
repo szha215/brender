@@ -330,3 +330,148 @@ fn stored_credentials_survive_json_persistence_while_remaining_redacted() -> Tes
     assert!(err.to_string().contains("invalid stored credential"));
     Ok(())
 }
+
+fn metal_settings() -> Test<(Settings, brender_core::settings::PoolSettings)> {
+    let mut s = settings()?;
+    let metal = s.pools.last_mut().ok_or("pool")?;
+    metal.backend = brender_core::settings::Backend::Metal;
+    metal.gpu = "metal".into();
+    let pool = metal.clone();
+    Ok((s, pool))
+}
+
+fn metal_order() -> LaunchOrder {
+    let mut req = order();
+    req.pool_id = "free".into();
+    req
+}
+
+fn metal_host_snapshot(s: &Settings, version: &'static str) -> Test<(Snapshot, Poll<'static>)> {
+    let mut snap = snapshot(s)?;
+    let h = snap.hosts.first_mut().ok_or("host")?;
+    h.key_hashes
+        .insert("key".into(), StoredHash::new("hash".into()));
+    let host_poll = Poll {
+        blender_version: version,
+        ..poll(None)
+    };
+    *h = updated(host::decide_host_poll(h, auth("one"), host_poll, s, at(1)))?;
+    Ok((snap, host_poll))
+}
+
+#[test]
+fn metal_pool_accepts_supported_patch_range_against_canonical_image() -> Test {
+    let expected = host::metal_image_digest("5.3.1", 4);
+    assert_eq!(
+        expected,
+        "sha256:b417836c722732d675a2df731ccd8624858e29c77bd3bd969272e46d8013f235"
+    );
+    for supported in ["5.3.2", "5.3.10"] {
+        assert_eq!(host::metal_image_digest(supported, 4), expected);
+    }
+    for unsupported in ["5.3.0", "5.4.0", "4.0.0", "5.03.1"] {
+        assert_ne!(host::metal_image_digest(unsupported, 4), expected);
+    }
+    assert_ne!(host::metal_image_digest("5.3.2", 5), expected);
+
+    let (s, metal_pool) = metal_settings()?;
+    for supported in ["5.3.2", "5.3.10"] {
+        let (mut snap, host_poll) = metal_host_snapshot(&s, supported)?;
+        assert_eq!(
+            pools::pool_status(&s, &snap, &metal_pool, at(2))?,
+            PoolStatus::Ready
+        );
+        queue(&s, &mut snap, "free")?;
+        let work = Work::Job(spec("free")?.job_id);
+        let launch = reserve(&s, &snap, work, "worker")?;
+        assert_eq!(reserved(&launch)?.entry.reserved, Cost::default());
+        let queued = updated(host::decide_host_launch_order(
+            snap.hosts.first().ok_or("host")?.clone(),
+            metal_order(),
+            "exec".into(),
+            None,
+            &s,
+            at(2),
+        ))?;
+        let poll_res = value(host::decide_host_poll(
+            &queued,
+            auth("one"),
+            host_poll,
+            &s,
+            at(3),
+        ))?;
+        assert_eq!(poll_res.pending_execution_id.as_deref(), Some("exec"));
+        let taken = value(host::decide_host_take(
+            queued,
+            auth("one"),
+            "exec",
+            Some((supported, 4)),
+            &s,
+            at(4),
+        ))?;
+        assert!(taken.is_some());
+    }
+    Ok(())
+}
+
+#[test]
+fn metal_pool_rejects_out_of_range_blender_versions_with_no_image() -> Test {
+    let (s, metal_pool) = metal_settings()?;
+    for unsupported in ["5.3.0", "5.4.0"] {
+        let (mut snap, bad_poll) = metal_host_snapshot(&s, unsupported)?;
+        assert_eq!(
+            pools::pool_status(&s, &snap, &metal_pool, at(2))?,
+            PoolStatus::NoImage
+        );
+        queue(&s, &mut snap, "free")?;
+        let work = Work::Job(spec("free")?.job_id);
+        rejects(&reserve(&s, &snap, work, "worker")?, Refusal::NoImage);
+        let host_record = snap.hosts.first().ok_or("host")?;
+        rejects(
+            &host::decide_host_launch_order(
+                host_record.clone(),
+                metal_order(),
+                "exec".into(),
+                None,
+                &s,
+                at(2),
+            ),
+            Refusal::NoImage,
+        );
+        let ready_host = updated(host::decide_host_poll(
+            host_record,
+            auth("one"),
+            poll(None),
+            &s,
+            at(2),
+        ))?;
+        let queued = updated(host::decide_host_launch_order(
+            ready_host,
+            metal_order(),
+            "exec".into(),
+            None,
+            &s,
+            at(3),
+        ))?;
+        let poll_res = value(host::decide_host_poll(
+            &queued,
+            auth("one"),
+            bad_poll,
+            &s,
+            at(4),
+        ))?;
+        assert_eq!(poll_res.pending_execution_id, None);
+        rejects(
+            &host::decide_host_take(
+                queued,
+                auth("one"),
+                "exec",
+                Some((unsupported, 4)),
+                &s,
+                at(5),
+            ),
+            Refusal::NoImage,
+        );
+    }
+    Ok(())
+}

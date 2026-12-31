@@ -5,7 +5,7 @@ use crate::{
     runner::{HostConfig, Spawn, Worker},
     runner_files::locate_runner,
 };
-use brender_protocol::host::HostTakeAnswer;
+use brender_protocol::{host::HostTakeAnswer, types::BlenderVersion};
 use rustix::process::{Pid, Signal, kill_process};
 use std::{
     env, io,
@@ -92,15 +92,16 @@ pub(crate) struct Metal {
 impl Spawn for Metal {
     type Child = Process;
 
-    async fn prepare(&mut self, config: &HostConfig) -> Result<()> {
+    async fn prepare(&mut self, config: &HostConfig) -> Result<BlenderVersion> {
         if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             return Err("brender host run requires Apple Silicon macOS".into());
         }
         self.source = source_app(config.source_app.as_deref())?;
         self.runner = locate_runner(config.runner_dir.as_deref())?;
         let app = MetalBlenderApp::new(&self.source, &config.state_dir, BUNDLE_ID)?;
+        let version = app.blender_version().clone();
         app.prepare_cache(&self.runner).await?;
-        Ok(())
+        Ok(version)
     }
 
     fn spawn(&mut self, config: &HostConfig, order: &HostTakeAnswer) -> Result<Process> {

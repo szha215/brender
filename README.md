@@ -58,7 +58,7 @@ binaries power slim cloud containers.
   (`brender spend --actual`).
 - **Fail-closed GPU isolation & memory safety** — Rust Edition 2024 with
   `#![forbid(unsafe_code)]`, strict GPU verification (never silently falls back
-  to CPU), sandboxed Blender 5.3.1 execution (macOS Seatbelt + locked APFS
+  to CPU), sandboxed Blender 5.3.x (>=5.3.1, <5.4.0) execution (macOS Seatbelt + locked APFS
   clone / unprivileged Linux worker with metadata isolation), secret redaction,
   REUSE 3.3 licensing, and `cargo-deny` policy checks.
 
@@ -73,7 +73,7 @@ binaries power slim cloud containers.
 Blender Python loop as a local Blender MCP, running remotely on real GPUs
 without requiring a local workstation GPU:
 
-- Open a live Blender 5.3.1 session from a packed `.blend`, a saved scene
+- Open a live Blender 5.3.x (>=5.3.1, <5.4.0) session from a packed `.blend`, a saved scene
   SHA-256, or the built-in empty Cycles scene (`scene="blank"`).
 - Run Python with `execute_blender_code` and inspect optional Cycles previews
   (rendered by default using the scene's denoiser settings, or skip with
@@ -136,7 +136,7 @@ flowchart LR
     CLI["brender CLI"] --> API["Render Service (brender up / brender-api)"]
     MCP["AI Agent (brender mcp)"] --> API
     API --> Host["Metal Host / Cloud Run & EC2 Workers"]
-    Host --> Runner["Sandboxed Blender 5.3.1 (Runner JSONL v1)"]
+    Host --> Runner["Sandboxed Blender 5.3.x (>=5.3.1, <5.4.0, Runner JSONL v1)"]
     API --> Store["State & Blobs (SQLite / Firestore + GCS)"]
 ```
 

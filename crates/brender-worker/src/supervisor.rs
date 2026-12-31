@@ -7,7 +7,7 @@ use std::{
 use brender_protocol::{
     MAX_ERROR_CHARS, RUNNER_JSONL_VERSION,
     runner::{Device, Format, RunnerRequest, RunnerResult, UsedSettings},
-    types::{Dimension, FrameNumber, Milliseconds},
+    types::{BlenderVersion, Dimension, FrameNumber, Milliseconds},
     wire::{FailureReason, ImageFormat, JobFailureIn, PhasesIn, RenderSettings, WorkerReportIn},
     worker::{
         EndRequest, HeartbeatRequest, LeaseName, RegisterAnswer, RendersOn, WorkAssignment,
@@ -290,7 +290,7 @@ impl Worker {
         let mut runner =
             BlenderProcess::start_in(&self.runner, self.device, self.scenes.path()).await?;
         let scene = path_text(scene)?;
-        let blender_version = self.runner.version.parse()?;
+        let blender_version = runner.blender_version().clone();
         let device = self.device;
         let allow_scripts = self.assignment.allow_scripts;
         let protocol = RUNNER_JSONL_VERSION;
@@ -320,7 +320,11 @@ impl Worker {
             .await;
         let opened = match result {
             Ok(RunnerResult::Open(open)) => self
-                .check(&open.used, settings.ok_or(Error::Runner)?)
+                .check(
+                    &open.used,
+                    settings.ok_or(Error::Runner)?,
+                    runner.blender_version(),
+                )
                 .map(|_| Some(open.used)),
             Ok(RunnerResult::Empty {}) if settings.is_none() => Ok(None),
             Err(Error::Runner | Error::Timeout) if !was_open => {
@@ -335,7 +339,12 @@ impl Worker {
         Ok((runner, opened?))
     }
 
-    pub fn check(&self, used: &UsedSettings, render: &RenderSettings) -> Result<[u32; 2]> {
+    pub fn check(
+        &self,
+        used: &UsedSettings,
+        render: &RenderSettings,
+        expected_blender_version: &BlenderVersion,
+    ) -> Result<[u32; 2]> {
         verify_used_device(used, self.device)?;
         if used.engine != "CYCLES" {
             return Err(Error::scene(
@@ -344,7 +353,7 @@ impl Worker {
             ));
         }
         let actual = used.resolution.map(i64::from);
-        if used.blender_version.as_ref() != self.runner.version
+        if &used.blender_version != expected_blender_version
             || used.format != format(render.format)
             || resolution(render).is_some_and(|size| size.map(i64::from) != actual)
             || render

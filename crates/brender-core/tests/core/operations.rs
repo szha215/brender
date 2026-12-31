@@ -1157,6 +1157,60 @@ fn metal_missing_host_is_incomplete_and_changed_digest_resolves_waiting_session(
 }
 
 #[test]
+fn metal_session_scheduling_accepts_supported_patches_and_refuses_out_of_range() -> Test {
+    let mut s = settings()?;
+    let p = s.pools.last_mut().ok_or("pool")?;
+    p.backend = brender_core::settings::Backend::Metal;
+    p.gpu = "metal".into();
+    let mut snap = snapshot(&s)?;
+    let mut metal_session = session();
+    metal_session.pool_id = "free".into();
+    let created = sessions::decide_create_session(
+        None,
+        metal_session,
+        Some(&scene()),
+        snap.pool("free")?.clone(),
+        &s,
+        false,
+    );
+    let [Record::Session(v), Record::Scene(input), Record::Pool(pool)] = created.writes.as_slice()
+    else {
+        return Err("create".into());
+    };
+    snap.sessions.push(v.clone());
+    snap.scenes.push(input.clone());
+    *snap.pools.last_mut().ok_or("free")? = pool.clone();
+
+    let h = snap.hosts.first_mut().ok_or("host")?;
+    h.session_id = Some("live".into());
+    h.seen_at = Some(at(1));
+    h.worker_protocol = Some(4);
+
+    for supported in ["5.3.2", "5.3.10"] {
+        snap.hosts.first_mut().ok_or("host")?.blender_version = Some(supported.into());
+        let plan = plan_tick(&s, &snap, at(2))?;
+        assert!(plan.actions.iter().any(|a| matches!(a, Action::Launch(_))));
+        assert!(
+            !plan
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::RefuseSession { .. }))
+        );
+    }
+    for unsupported in ["5.3.0", "5.4.0"] {
+        snap.hosts.first_mut().ok_or("host")?.blender_version = Some(unsupported.into());
+        let plan = plan_tick(&s, &snap, at(2))?;
+        assert!(!plan.actions.iter().any(|a| matches!(a, Action::Launch(_))));
+        assert!(plan.actions.iter().any(|a| matches!(
+            a,
+            Action::RefuseSession { session_id, possible_minutes: 0, .. }
+                if session_id == &v.session_id
+        )));
+    }
+    Ok(())
+}
+
+#[test]
 fn fleet_redacts_hex_secret_labels_on_jobs_and_sessions() -> Test {
     use brender_protocol::client::fleet::ActiveWork;
     let s = settings()?;

@@ -13,7 +13,8 @@ pub const SIGN_OF_LIFE_SECONDS: Seconds = 30;
 pub const PICKUP_DEADLINE_SECONDS: Seconds = 25;
 #[must_use]
 pub fn metal_image_digest(version: &str, protocol: u64) -> String {
-    let payload = format!("metal\nblender={version}\nprotocol={protocol}\n");
+    let key = brender_protocol::metal_image_version_key(version);
+    let payload = format!("metal\nblender={key}\nprotocol={protocol}\n");
     format!("sha256:{}", hash_secret(&payload))
 }
 fn pickup(o: &HostOrder) -> UtcTime {

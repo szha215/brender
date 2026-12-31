@@ -209,7 +209,10 @@ impl Batch<'_> {
         };
         self.pin(&render.used)?;
         self.worker.phase(Phase::Uploading)?;
-        let size = self.worker.check(&render.used, self.settings)?;
+        let expected_version = self.runner.as_ref().ok_or(Error::Runner)?.blender_version();
+        let size = self
+            .worker
+            .check(&render.used, self.settings, expected_version)?;
         attempt
             .publish(self.worker, &path, render, size, elapsed)
             .await

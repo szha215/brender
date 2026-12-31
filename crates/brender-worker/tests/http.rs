@@ -530,3 +530,23 @@ async fn batch_worker_renders_webp_and_jpeg_frames_end_to_end() -> Test {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn batch_worker_accepts_supported_5_3_2_patch_end_to_end() -> Test {
+    exercise("version_532", End::NoWork, async |server| {
+        server.start_batch(SCENE).await?;
+        server.post("heartbeat").await?.reply(json!({})).await?;
+        let request = server.post("frames/upload").await?;
+        let meta = request.json()?;
+        request.reply(server.signed()).await?;
+        let _ = server.put(&meta).await?;
+        server.post("frames/commit").await?.reply(json!({})).await?;
+        server
+            .post("claim")
+            .await?
+            .reply(json!({"end":"no_work"}))
+            .await?;
+        server.end(End::NoWork).await
+    })
+    .await
+}

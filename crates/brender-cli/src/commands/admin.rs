@@ -8,7 +8,7 @@ use std::{
 use brender_client::{BrenderApi, ClientError};
 use brender_core::transitions::host::metal_image_digest;
 use brender_protocol::{
-    EXPECTED_BLENDER_VERSION, WORKER_PROTOCOL,
+    EXPECTED_BLENDER_VERSION, SUPPORTED_BLENDER_VERSION_RANGE, WORKER_PROTOCOL,
     client::{
         DeployStepRequest, ImageRequest, KeyAnswer, KeyRequest, LimitsRequest, PauseRequest,
         PeriodLimit, PoolOrderRequest, ProjectAnswer, ProjectRequest, Scope, StatusAnswer,
@@ -311,7 +311,7 @@ async fn run_images(api: &BrenderApi, command: AdminImages) -> Result {
     let images = api.admin_make_image_default(&pool, slot, &step).await?;
     let short_digest: String = digest_str.chars().take(19).collect();
     let text = format!(
-        "pool {pool}: slot {slot} is the default, Blender {EXPECTED_BLENDER_VERSION}, {short_digest}"
+        "pool {pool}: slot {slot} is the default, Blender {SUPPORTED_BLENDER_VERSION_RANGE}, {short_digest}"
     );
     Ok(Report::new(json!(images), text))
 }

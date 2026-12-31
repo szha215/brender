@@ -12,13 +12,14 @@ use std::{
 
 use brender_capture::DRAIN_TIMEOUT as DRAIN;
 use brender_protocol::{
-    EXPECTED_BLENDER_VERSION, MAX_COMMAND_ERROR_CHARS, MAX_ERROR_CHARS,
+    MAX_COMMAND_ERROR_CHARS, MAX_ERROR_CHARS, is_supported_blender_version,
     redact::redact_text,
     runner::{
         Device, MAX_RUNNER_LINE_BYTES, RunnerFailure, RunnerReply, RunnerRequest, RunnerResult,
-        UsedSettings, parse_ready_line, parse_reply_line, validate_used_device,
+        UsedSettings, parse_ready_line, parse_ready_line_supported, parse_reply_line,
+        validate_used_device,
     },
-    types::{Positive, SecretString},
+    types::{BlenderVersion, Positive, SecretString},
     wire::FailureReason,
 };
 use command_fds::{CommandFdExt, FdMapping};
@@ -42,7 +43,7 @@ pub type Wrapper = Arc<dyn Fn(Command, &Path, &Path) -> Result<Command> + Send +
 pub struct RunnerConfig {
     pub executable: PathBuf,
     pub script: PathBuf,
-    pub version: String,
+    pub version: Option<String>,
     pub required_device: Option<Device>,
     pub start_timeout: Duration,
     pub wrap_command: Option<Wrapper>,
@@ -54,7 +55,7 @@ impl Default for RunnerConfig {
         Self {
             executable: "/opt/blender/blender".into(),
             script: "/opt/brender-runner/start.py".into(),
-            version: EXPECTED_BLENDER_VERSION.into(),
+            version: None,
             required_device: None,
             start_timeout: Duration::from_secs(300),
             wrap_command: None,
@@ -238,7 +239,7 @@ impl Drop for Cleanup {
     }
 }
 
-pub struct BlenderProcess {
+struct ChildProcess {
     child: Child,
     owner: u32,
     group: Option<Pid>,
@@ -251,13 +252,31 @@ pub struct BlenderProcess {
     cleanup: Mutex<Cleanup>,
 }
 
+pub struct BlenderProcess {
+    inner: ChildProcess,
+    blender_version: BlenderVersion,
+}
+
 fn stream(socket: Socket) -> Result<UnixStream> {
     socket.set_nonblocking(true)?;
     Ok(UnixStream::from_std(socket)?)
 }
 
-impl BlenderProcess {
-    pub async fn start_in(config: &RunnerConfig, device: Device, scenes: &Path) -> Result<Self> {
+fn validate_ready(line: &[u8], expected_version: Option<&str>) -> Result<BlenderVersion> {
+    let ready = match expected_version {
+        Some(expected) => {
+            if !is_supported_blender_version(expected) {
+                return Err(Error::Runner);
+            }
+            parse_ready_line(line, expected).map_err(|_| Error::Runner)?
+        }
+        None => parse_ready_line_supported(line).map_err(|_| Error::Runner)?,
+    };
+    Ok(ready.blender_version)
+}
+
+impl ChildProcess {
+    async fn spawn(config: &RunnerConfig, device: Device, scenes: &Path) -> Result<Self> {
         if config
             .required_device
             .is_some_and(|required| required != device)
@@ -288,7 +307,7 @@ impl BlenderProcess {
             let output = output.clone();
             async move { output.drain().await }
         });
-        let mut process = Self {
+        Ok(Self {
             child,
             owner,
             group: Some(group),
@@ -299,54 +318,7 @@ impl BlenderProcess {
             device,
             sequence: 0,
             cleanup: Mutex::new(cleanup),
-        };
-        let ready = timeout(config.start_timeout, process.line())
-            .await
-            .map_err(|_| Error::Timeout)
-            .and_then(std::convert::identity)
-            .and_then(|line| parse_ready_line(&line, &config.version).map_err(|_| Error::Runner));
-        if let Err(error) = ready {
-            process.stop().await?;
-            return Err(error);
-        }
-        Ok(process)
-    }
-
-    #[must_use]
-    pub fn owner(&self) -> u32 {
-        self.owner
-    }
-
-    #[must_use]
-    pub fn workspace(&self) -> &Path {
-        self.home.path()
-    }
-
-    #[must_use]
-    pub fn last_output(&self) -> Vec<String> {
-        let Ok(mut tail) = self.output.tail.lock() else {
-            return Vec::new();
-        };
-        self.output.pending(&mut tail);
-        let partial = (!tail.pending.is_empty()).then_some(&tail.pending);
-        tail.lines
-            .iter()
-            .skip(usize::from(partial.is_some() && tail.lines.len() == 200))
-            .chain(partial)
-            .map(|line| {
-                redact_text(&String::from_utf8_lossy(line))
-                    .chars()
-                    .take(2000)
-                    .collect()
-            })
-            .collect()
-    }
-
-    pub fn forget_output(&self) {
-        if let Ok(mut tail) = self.output.tail.lock() {
-            self.output.pending(&mut tail);
-            *tail = Tail::default();
-        }
+        })
     }
 
     async fn line(&mut self) -> Result<Vec<u8>> {
@@ -363,18 +335,108 @@ impl BlenderProcess {
         Ok(data)
     }
 
+    fn kill(&mut self) {
+        if let Some(pid) = self.group.take() {
+            let _ = kill_process_group(pid, Signal::KILL);
+        }
+    }
+
+    async fn stop(&mut self) -> Result<()> {
+        self.kill();
+        timeout(REAP, self.child.wait())
+            .await
+            .map_err(|_| Error::Timeout)??;
+        if !self.drain.is_finished() && timeout(DRAIN, &mut self.drain).await.is_err() {
+            self.drain.abort();
+        }
+        self.cleanup.get_mut().map_err(|_| Error::Io)?.run();
+        Ok(())
+    }
+}
+
+impl Drop for ChildProcess {
+    fn drop(&mut self) {
+        self.kill();
+        self.drain.abort();
+    }
+}
+
+impl BlenderProcess {
+    pub async fn start_in(config: &RunnerConfig, device: Device, scenes: &Path) -> Result<Self> {
+        let mut inner = ChildProcess::spawn(config, device, scenes).await?;
+        let ready = timeout(config.start_timeout, inner.line())
+            .await
+            .map_err(|_| Error::Timeout)
+            .and_then(std::convert::identity)
+            .and_then(|line| validate_ready(&line, config.version.as_deref()));
+        match ready {
+            Ok(blender_version) => Ok(Self {
+                inner,
+                blender_version,
+            }),
+            Err(error) => {
+                inner.stop().await?;
+                Err(error)
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn blender_version(&self) -> &BlenderVersion {
+        &self.blender_version
+    }
+
+    #[must_use]
+    pub fn owner(&self) -> u32 {
+        self.inner.owner
+    }
+
+    #[must_use]
+    pub fn workspace(&self) -> &Path {
+        self.inner.home.path()
+    }
+
+    #[must_use]
+    pub fn last_output(&self) -> Vec<String> {
+        let Ok(mut tail) = self.inner.output.tail.lock() else {
+            return Vec::new();
+        };
+        self.inner.output.pending(&mut tail);
+        let partial = (!tail.pending.is_empty()).then_some(&tail.pending);
+        tail.lines
+            .iter()
+            .skip(usize::from(partial.is_some() && tail.lines.len() == 200))
+            .chain(partial)
+            .map(|line| {
+                redact_text(&String::from_utf8_lossy(line))
+                    .chars()
+                    .take(2000)
+                    .collect()
+            })
+            .collect()
+    }
+
+    pub fn forget_output(&self) {
+        if let Ok(mut tail) = self.inner.output.tail.lock() {
+            self.inner.output.pending(&mut tail);
+            *tail = Tail::default();
+        }
+    }
+
     async fn exchange(&mut self, request: &RunnerRequest) -> Result<RunnerReply> {
         let mut line = serde_json::to_vec(request).map_err(|_| Error::Runner)?;
         line.push(b'\n');
         if line.len() > MAX_RUNNER_LINE_BYTES {
             return Err(Error::Runner);
         }
-        self.channel
+        self.inner
+            .channel
             .get_mut()
             .write_all(&line)
             .await
             .map_err(|_| Error::Runner)?;
-        parse_reply_line(&self.line().await?, request, self.device).map_err(|e| match e {
+        parse_reply_line(&self.inner.line().await?, request, self.inner.device).map_err(|e| match e
+        {
             RunnerFailure::CommandFailed => {
                 Error::Command("preview did not use the required GPU device".into())
             }
@@ -388,10 +450,10 @@ impl BlenderProcess {
         limit: Duration,
         make: impl FnOnce(Positive) -> RunnerRequest,
     ) -> Result<RunnerResult> {
-        self.sequence = self.sequence.checked_add(1).ok_or(Error::Runner)?;
-        let id = self.sequence.try_into()?;
+        self.inner.sequence = self.inner.sequence.checked_add(1).ok_or(Error::Runner)?;
+        let id = self.inner.sequence.try_into()?;
         let request = make(id);
-        if request.id() != id || self.group.is_none() {
+        if request.id() != id || self.inner.group.is_none() {
             return Err(Error::Runner);
         }
         match timeout(limit, self.exchange(&request)).await {
@@ -418,7 +480,7 @@ impl BlenderProcess {
             Ok(Ok(RunnerReply::Refused { error, .. })) => {
                 let reason = refusal(error.code.as_ref(), &error.message);
                 if matches!(reason, Error::Scene { .. })
-                    && let Ok(mut tail) = self.output.tail.lock()
+                    && let Ok(mut tail) = self.inner.output.tail.lock()
                 {
                     tail.push(format!("\n{}\n", redact_text(&error.message)).as_bytes());
                 }
@@ -436,8 +498,8 @@ impl BlenderProcess {
     }
 
     pub fn exited(&mut self) -> Result<bool> {
-        if self.child.try_wait()?.is_some() {
-            self.kill();
+        if self.inner.child.try_wait()?.is_some() {
+            self.inner.kill();
             return Ok(true);
         }
         Ok(false)
@@ -446,34 +508,13 @@ impl BlenderProcess {
     pub async fn quit(mut self) -> Result<()> {
         let answer = self.request(REAP, |id| RunnerRequest::Quit { id }).await;
         let clean = answer.is_ok()
-            && matches!(timeout(EXIT,self.child.wait()).await,Ok(Ok(status)) if status.success());
+            && matches!(timeout(EXIT,self.inner.child.wait()).await,Ok(Ok(status)) if status.success());
         self.stop().await?;
         if clean { Ok(()) } else { Err(Error::Runner) }
     }
 
-    fn kill(&mut self) {
-        if let Some(pid) = self.group.take() {
-            let _ = kill_process_group(pid, Signal::KILL);
-        }
-    }
-
     pub async fn stop(&mut self) -> Result<()> {
-        self.kill();
-        timeout(REAP, self.child.wait())
-            .await
-            .map_err(|_| Error::Timeout)??;
-        if !self.drain.is_finished() && timeout(DRAIN, &mut self.drain).await.is_err() {
-            self.drain.abort();
-        }
-        self.cleanup.get_mut().map_err(|_| Error::Io)?.run();
-        Ok(())
-    }
-}
-
-impl Drop for BlenderProcess {
-    fn drop(&mut self) {
-        self.kill();
-        self.drain.abort();
+        self.inner.stop().await
     }
 }
 

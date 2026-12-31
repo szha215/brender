@@ -45,7 +45,7 @@ HTTPS reverse proxy.
 ## Apple Silicon Metal host and workers
 
 On Apple Silicon macOS, configure the service URL and a per-host key and
-install Blender 5.3.1. `brender host run` discovers the bundled
+install Blender 5.3.x (>=5.3.1, <5.4.0). `brender host run` discovers the bundled
 process-isolated GPL-3.0-or-later [Blender runner](../runtime/blender/)
 automatically at `./runtime/blender` when run from the repository root or an
 extracted release archive, or accepts `--runner <PATH>` to point elsewhere (see

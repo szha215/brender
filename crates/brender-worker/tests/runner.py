@@ -48,9 +48,16 @@ def render_jpeg(width, height):
     return b"\xff\xd8" + com + sof + sos + b"\xff\xd9"
 
 
+reported_version = {
+    "version": "5.3.0",
+    "version_532": "5.3.2",
+    "version_540": "5.4.0",
+}.get(mode, "5.3.1")
+
+
 def used(size, fmt="PNG"):
     return dict(resolution=size, samples=4, camera="Camera", format=fmt,
-                blender_version="5.3.1", engine="CYCLES", device="CPU" if mode == "cpu" else "METAL",
+                blender_version=reported_version, engine="CYCLES", device="CPU" if mode == "cpu" else "METAL",
                 device_names=["GPU"], test_only_cpu=mode == "flag", color_mode="RGB", color_depth="8")
 
 
@@ -60,7 +67,7 @@ if mode == "oversize":
 if mode == "flood":
     os.write(2, b"\xff" * 200000 + b"\n")
     os.write(1, b"\n".join([b"x" * 3000] * 210) + b"\nlast\n")
-send(dict(event="ready", protocol=1, blender_version="5.3.0" if mode == "version" else "5.3.1"))
+send(dict(event="ready", protocol=1, blender_version=reported_version))
 opened_format = "PNG"
 for line in channel.makefile("rb"):
     req = json.loads(line)
@@ -88,7 +95,11 @@ for line in channel.makefile("rb"):
         assert scene in (b"BLENDER-initial", b"BLENDER-saved")
         if mode == "reopen" and scene == b"BLENDER-saved":
             os._exit(2)
-        assert req["device"] == "METAL" and req["protocol"] == 1
+        assert (
+            req["device"] == "METAL"
+            and req["protocol"] == 1
+            and req["blender_version"] == reported_version
+        )
         if op == "open":
             opened_format = req.get("format", "PNG")
             result = dict(used=used([16, 16], opened_format))

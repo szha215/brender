@@ -10,7 +10,7 @@ verify end-to-end readiness.
   service URL and a private API key file (mode `0600` on Unix, regular file,
   not a symlink).
 - **Running a local Apple Silicon Metal host (macOS):** Apple Silicon Mac with
-  Blender 5.3.1 installed at `/Applications/Blender.app` (or pass
+  Blender 5.3.x (>=5.3.1, <5.4.0) installed at `/Applications/Blender.app` (or pass
   `--blender-app <PATH>`).
 - **Building from source (optional):** Rust toolchain matching
   [rust-toolchain.toml](../rust-toolchain.toml) installed via `rustup`.
@@ -160,7 +160,7 @@ client:
 | Tool | Purpose |
 | --- | --- |
 | `pool_info` | Discover available pools, configured presets, and default target |
-| `start_session` | Start an interactive Blender 5.3.1 GPU session from a packed `.blend`, saved SHA-256, or `scene="blank"` |
+| `start_session` | Start an interactive Blender 5.3.x (>=5.3.1, <5.4.0) GPU session from a packed `.blend`, saved SHA-256, or `scene="blank"` |
 | `execute_blender_code` | Run Blender Python (`bpy`) inside the live session; returns optional Cycles previews (`format`: `webp`, `jpg`, `png`; `picture=false` to skip; `frames` for multi-frame checks; `download_to` + `overwrite` to save verified files to disk) |
 | `session_status` | Inspect active session state, generation, pool, and estimated spend |
 | `save_session` | Persist a durable scene checkpoint and return its content-addressed SHA-256 |
