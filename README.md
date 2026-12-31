@@ -5,12 +5,13 @@
 *Pure-Rust Blender Cycles GPU render queue, local Apple Silicon Metal server, multi-cloud control plane, and Remote Cycles MCP server for AI agents and studios.*
 
 [![CI](https://github.com/szha215/brender/actions/workflows/ci.yml/badge.svg)](https://github.com/szha215/brender/actions/workflows/ci.yml)
-[![Server & CLI: AGPL-3.0-or-later](https://img.shields.io/badge/Server%20%26%20CLI-AGPL--3.0--or--later-blue.svg)](LICENSES/AGPL-3.0-or-later.txt)
-[![Client & MCP: MIT](https://img.shields.io/badge/Client%20%26%20MCP-MIT-blue.svg)](LICENSES/MIT.txt)
-[![Runner: GPL-3.0-or-later](https://img.shields.io/badge/Runner-GPL--3.0--or--later-blue.svg)](LICENSES/GPL-3.0-or-later.txt)
 [![REUSE 3.3](https://img.shields.io/badge/REUSE-3.3%20compliant-brightgreen.svg)](REUSE.toml)
 [![Rust 1.101+](https://img.shields.io/badge/Rust-1.101%2B-orange.svg)](rust-toolchain.toml)
 [![Unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-success.svg)](Cargo.toml)
+<br />
+[![Server & CLI: AGPL-3.0-or-later](https://img.shields.io/badge/Server%20%26%20CLI-AGPL--3.0--or--later-blue.svg)](LICENSES/AGPL-3.0-or-later.txt)
+[![Client & MCP: MIT](https://img.shields.io/badge/Client%20%26%20MCP-MIT-blue.svg)](LICENSES/MIT.txt)
+[![Runner: GPL-3.0-or-later](https://img.shields.io/badge/Runner-GPL--3.0--or--later-blue.svg)](LICENSES/GPL-3.0-or-later.txt)
 
 [Features](#features) • [AI Agents & MCP](#ai-agents-and-remote-cycles-mcp) • [Quick Start](#quick-start) • [Architecture](#architecture) • [Docs](#documentation) • [License](#license)
 
@@ -134,9 +135,9 @@ documentation.
 flowchart LR
     CLI["brender CLI"] --> API["Render Service (brender up / brender-api)"]
     MCP["AI Agent (brender mcp)"] --> API
-    API --> Store["State & Blobs (SQLite / Firestore + GCS)"]
     API --> Host["Metal Host / Cloud Run & EC2 Workers"]
     Host --> Runner["Sandboxed Blender 5.3.1 (Runner JSONL v1)"]
+    API --> Store["State & Blobs (SQLite / Firestore + GCS)"]
 ```
 
 One control plane schedules every pool in a deployment — local Macs, LAN hosts,
