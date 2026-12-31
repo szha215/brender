@@ -8,8 +8,8 @@ publish = false
 
 [dependencies]
 base64 = "0.22"
-brender-client = { path = "../brender-client", version = "0.1.0" }
-brender-protocol = { path = "../brender-protocol", version = "0.1.0", features = ["schemars"] }
+brender-client = { path = "../brender-client", version = "0.1.1" }
+brender-protocol = { path = "../brender-protocol", version = "0.1.1", features = ["schemars"] }
 regex-lite = "0.1"
 rmcp = { version = "3.17", default-features = false, features = ["server", "transport-io"] }
 schemars = "1"

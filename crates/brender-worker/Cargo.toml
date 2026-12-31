@@ -7,8 +7,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
-brender-capture = { path = "../brender-capture", version = "0.1.0" }
-brender-protocol = { path = "../brender-protocol", version = "0.1.0" }
+brender-capture = { path = "../brender-capture", version = "0.1.1" }
+brender-protocol = { path = "../brender-protocol", version = "0.1.1" }
 command-fds = "0.3.4"
 futures-util = { version = "0.3", default-features = false }
 getrandom = "0.4"

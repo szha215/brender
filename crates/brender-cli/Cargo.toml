@@ -14,13 +14,13 @@ name = "brender"
 path = "src/main.rs"
 
 [dependencies]
-brender-client = { path = "../brender-client", version = "0.1.0" }
-brender-core = { path = "../brender-core", version = "0.1.0" }
-brender-host = { path = "../brender-host", version = "0.1.0" }
-brender-mcp = { path = "../brender-mcp", version = "0.1.0" }
-brender-protocol = { path = "../brender-protocol", version = "0.1.0" }
-brender-server-local = { path = "../brender-server-local", version = "0.1.0" }
-brender-worker = { path = "../brender-worker", version = "0.1.0" }
+brender-client = { path = "../brender-client", version = "0.1.1" }
+brender-core = { path = "../brender-core", version = "0.1.1" }
+brender-host = { path = "../brender-host", version = "0.1.1" }
+brender-mcp = { path = "../brender-mcp", version = "0.1.1" }
+brender-protocol = { path = "../brender-protocol", version = "0.1.1" }
+brender-server-local = { path = "../brender-server-local", version = "0.1.1" }
+brender-worker = { path = "../brender-worker", version = "0.1.1" }
 clap = { version = "4", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = { version = "0.4", features = ["std"] }

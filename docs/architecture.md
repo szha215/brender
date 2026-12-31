@@ -13,7 +13,7 @@ SHA-256 identifies its contents, so workers can reuse an uploaded scene.
 | Deployment | Authority | Host registration |
 | --- | --- | --- |
 | Local or LAN | `brender-server-local` with SQLite and a local blob directory | All Macs register with the same server. LAN connections require HTTPS. |
-| Hybrid or cloud | A single cloud API with shared state and object storage | Local, LAN and cloud pools use the cloud API directly. No local scheduler manages the same pools. |
+| Hybrid or cloud | Single Cloud Run API (`brender-api`) backed by Firestore Native and GCS via `brender-cloud` | Local Metal hosts, LAN hosts, Cloud Run GPU jobs and AWS EC2 workers connect to the single cloud API directly. No local scheduler manages the same pools. |
 
 The scheduler considers pools in configured priority order. Before starting a
 paid GPU it must atomically check daily and monthly limits and persist a spend
@@ -29,14 +29,15 @@ an idle worker, missing scene or zero balance could duplicate work or spend.
 
 | Crate | Responsibility |
 | --- | --- |
-| `brender-cli` | Parse commands and format text or JSON output. Delegate domain decisions to the shared client and server. |
+| `brender-cli` | Parse commands (including `spend`, `admin`, `host`, `worker`, `server`, `up` and `mcp`) and format text or JSON output. Delegate domain decisions to the shared client and server. |
 | `brender-mcp` | Expose pool discovery and session start, execution, status, save and stop over MCP stdio. Use the client in process. |
-| `brender-client` | Authenticate, enforce HTTPS outside loopback, bound retries and deadlines, preserve idempotency keys, stream uploads and resume four-way parallel downloads without overwriting published frames. |
+| `brender-client` | Authenticate, enforce HTTPS outside loopback, bound retries and deadlines, preserve idempotency keys, stream FastCDC chunked uploads and resume four-way parallel downloads without overwriting published frames. |
 | `brender-protocol` | Define wire types, validate messages, redact secrets and check compatibility with the [test vectors](../contracts/v4/README.md). |
-| `brender-core` | Compute deterministic routing, frame chunks, leases, cleanup and ledger transitions without I/O. |
-| `brender-server-local` | Serve HTTP, persist state and blobs, and wake waiting tasks after state changes. |
+| `brender-core` | Compute deterministic routing, frame chunks, leases, cleanup, spend reconciliation and ledger transitions without I/O. |
+| `brender-cloud` | Pure-Rust GCP and AWS cloud adapters: Firestore Native state store with direct wire codec and consolidated `batchGet` views, GCS signed URLs and bounded-concurrent chunked storage, Cloud Run Jobs and AWS EC2 worker launch plus concurrent multi-pool and slot inspections (SigV4 + Workload Identity OIDC), BigQuery billing export queries, and a shared pooled TLS/HTTP client. |
+| `brender-server-local` | Serve Client, Host, Worker and internal HTTP routes, persist state and blobs against either SQLite + local disk or Firestore + GCS (`brender-cloud`), run local or multi-cloud tick reconciliation, wake waiting tasks, and provide the standalone lean `brender-api` container binary. |
 | `brender-host` | Poll for orders, start workers under an exclusive lock and verify PID, process group, start time and arguments before reaping an orphan. Keep active Macs awake and require explicit opt-in for idle wake locks. |
-| `brender-worker` | Supervise render and session processes, validate results, asynchronously repack PNGs with lossless opaque-alpha stripping, encode pure-Rust WebP and losslessly strip JPEG metadata up to 7680 × 4320, and transfer output using scoped credentials. |
+| `brender-worker` | Supervise render and session processes, validate results, asynchronously repack PNGs with adaptive filtering and lossless opaque-alpha stripping, encode pure-Rust WebP, losslessly strip JPEG metadata up to 7680 × 4320, transfer output using scoped credentials, and provide the standalone lean `brender-worker` container binary. |
 | `brender-capture` | Capture bounded process output under supervisor control and isolate late writes from subsequent commands. |
 | `xtask` | Enforce the [Rust source rules](adr/0001-zero-comment-and-rust-hygiene.md) across the workspace. |
 
@@ -44,6 +45,37 @@ The CLI and MCP server share Client HTTP v1. Hosts poll over Host HTTP v1,
 and workers register and claim work over Worker HTTP v4. Only the worker
 supervisor talks to the runner over Runner JSONL v1. The [wire specification](protocol-boundaries.md)
 defines how each peer authenticates and validates messages.
+
+## Container binaries and cloud deployment
+
+Workstations and Apple Silicon hosts use the unified `brender` binary from
+`brender-cli`. Cloud containers ship two dedicated lean binaries to minimize
+image size, cold start latency and runtime memory:
+
+- **`brender-api`** (`crates/brender-server-local/src/bin/brender-api.rs`,
+  built by [deploy/api.Dockerfile](../deploy/api.Dockerfile)) — runs the HTTP
+  control plane on `gcr.io/distroless/cc-debian13:nonroot` without CLI, MCP,
+  host, or worker code.
+- **`brender-worker`** (`crates/brender-worker/src/main.rs`, built by
+  [deploy/worker.Dockerfile](../deploy/worker.Dockerfile)) — runs the worker
+  supervisor alongside Blender 5.3.1 and the process-isolated GPL-3.0-or-later
+  runner under `runtime/blender/` (default `production` target; `test` target
+  enables CPU-only test markers).
+
+Infrastructure-as-code templates live under `deploy/`:
+
+- **Google Cloud ([deploy/gcp/README.md](../deploy/gcp/README.md)):** Pinned
+  OpenTofu configuration provisioning least-privilege IAM, GCS blob storage,
+  dedicated Firestore Native with weekly backups and composite indexes,
+  Artifact Registry, the Cloud Run API service, four Cloud Run GPU job slots
+  per pool, Cloud Scheduler triggers for `/internal/tick` and optional
+  `POST /internal/bill` (enabled when BigQuery billing export is configured),
+  an optional BigQuery billing export view, and monthly budget alerts.
+- **AWS EC2 ([deploy/aws/build.sh](../deploy/aws/build.sh)):** Hardened Amazon
+  Linux 2023 GPU worker AMI builder (`deploy/aws/`) with pinned NVIDIA open
+  kernel drivers and container toolkit, IMDSv2 hop-limit and iptables metadata
+  isolation (`brender-start`), `tmpfs` container metadata storage, and scoped
+  IAM roles federated via GCP Workload Identity OIDC.
 
 ## SQLite integrity
 

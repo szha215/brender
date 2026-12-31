@@ -126,7 +126,7 @@ jobs:
           install -m 0755 target/release/brender "${stage}/brender"
           cp runtime/blender/start.py runtime/blender/LICENSE runtime/blender/README.md "${stage}/runtime/blender/"
           cp runtime/blender/brender_runner/*.py "${stage}/runtime/blender/brender_runner/"
-          cp LICENSE README.md CHANGELOG.md "${stage}/"
+          cp LICENSE README.md "${stage}/"
           cp -R LICENSES "${stage}/LICENSES"
           COPYFILE_DISABLE=1 tar -czf "${stage}.tar.gz" "$stage"
       - name: Upload release archive to draft release
