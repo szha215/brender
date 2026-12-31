@@ -1,11 +1,11 @@
 use brender_client::{BrenderApi, ClientError};
 use brender_protocol::{
-    EXPECTED_BLENDER_VERSION, WORKER_PROTOCOL,
+    WORKER_PROTOCOL,
     host::{
         HostDisconnectRequest, HostEndedRequest, HostPollAnswer, HostPollRequest, HostTakeAnswer,
         HostTakeRequest,
     },
-    types::{OperationId, PoolId, UtcTime},
+    types::{BlenderVersion, OperationId, PoolId, UtcTime},
 };
 use rustix::process::Pid;
 use std::{
@@ -39,7 +39,7 @@ pub trait Worker {
 
 pub trait Spawn {
     type Child: Worker;
-    fn prepare(&mut self, config: &HostConfig) -> impl Future<Output = Result<()>>;
+    fn prepare(&mut self, config: &HostConfig) -> impl Future<Output = Result<BlenderVersion>>;
     fn spawn(&mut self, config: &HostConfig, order: &HostTakeAnswer) -> Result<Self::Child>;
 }
 
@@ -132,10 +132,10 @@ pub async fn run_with(
     })
     .await
     .map_err(io::Error::other)??;
-    tokio::select! {
+    let blender_version = tokio::select! {
         ()=stop.cancelled()=>return Ok(()),
         result=spawn.prepare(config)=>result?,
-    }
+    };
     let _awake = if config.keep_awake {
         caffeinate(std::process::id())
     } else {
@@ -145,7 +145,7 @@ pub async fn run_with(
         session_id: session()?,
         previous_session_id: state::previous(&config.state_dir, &config.pool)?,
         paused: false,
-        blender_version: EXPECTED_BLENDER_VERSION.parse()?,
+        blender_version,
         worker_protocol: WORKER_PROTOCOL.try_into()?,
         running_execution_id: None,
     };
@@ -388,7 +388,7 @@ impl<S: Spawn, C: Clock, P: ProcessIdentity + Send + Sync + 'static> Host<'_, S,
 
     async fn start(&mut self, id: OperationId, taken: &HostTakeAnswer) -> Result<()> {
         let digest = metal_image_digest(
-            EXPECTED_BLENDER_VERSION,
+            self.poll.blender_version.as_ref(),
             u32::try_from(WORKER_PROTOCOL).map_err(|_| "invalid protocol")?,
         );
         if taken.execution_id != id || taken.image_digest.as_ref() != digest {

@@ -283,6 +283,18 @@ pub fn parse_ready_line(
     Ok(event)
 }
 
+pub fn parse_ready_line_supported(line: &[u8]) -> Result<ReadyEvent, RunnerFailure> {
+    let event: ReadyEvent =
+        serde_json::from_slice(line_body(line)?).map_err(|_| RunnerFailure::BlenderCrashed)?;
+    if event.event != "ready"
+        || event.protocol != RUNNER_JSONL_VERSION
+        || !crate::is_supported_blender_version(event.blender_version.as_ref())
+    {
+        return Err(RunnerFailure::BlenderCrashed);
+    }
+    Ok(event)
+}
+
 pub fn parse_reply_line(
     line: &[u8],
     request: &RunnerRequest,

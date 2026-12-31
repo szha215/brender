@@ -19,7 +19,7 @@ use brender_protocol::{
     EXPECTED_BLENDER_VERSION, WORKER_PROTOCOL,
     client::{DeployStepRequest, ImageRequest, KeyRequest, ProjectRequest, Scope},
     host::HostTakeAnswer,
-    types::{ApiToken, OperationId, PoolId, Positive, UtcTime},
+    types::{ApiToken, BlenderVersion, OperationId, PoolId, Positive, UtcTime},
 };
 use brender_server_local::{Services, serve_with_shutdown};
 use brender_worker::{api::Config as WorkerConfig, blender_process::RunnerConfig};
@@ -219,8 +219,11 @@ pub struct WorkerSpawner {
 impl Spawn for WorkerSpawner {
     type Child = InProcessWorker;
 
-    fn prepare(&mut self, _config: &HostConfig) -> impl Future<Output = brender_host::Result<()>> {
-        std::future::ready(Ok(()))
+    fn prepare(
+        &mut self,
+        _config: &HostConfig,
+    ) -> impl Future<Output = brender_host::Result<BlenderVersion>> {
+        std::future::ready(EXPECTED_BLENDER_VERSION.parse().map_err(Into::into))
     }
 
     fn spawn(

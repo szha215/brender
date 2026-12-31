@@ -3,7 +3,7 @@ use crate::{
     runner_files::Staged,
     state::{Lock, atomic_write, lock, private_dir, remove},
 };
-use brender_protocol::EXPECTED_BLENDER_VERSION;
+use brender_protocol::{is_supported_blender_version, types::BlenderVersion};
 use brender_worker::{
     blender_process::RunnerConfig,
     macos_sandbox::{self, SandboxPaths},
@@ -116,9 +116,9 @@ fn erase(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn stamp(source: &Path) -> Result<String> {
+fn stamp(source: &Path, blender_version: &BlenderVersion) -> Result<String> {
     let mut hash = Sha256::new();
-    hash.update(format!("{EXPECTED_BLENDER_VERSION}\n{BUNDLE_ID}\n"));
+    hash.update(format!("{blender_version}\n{BUNDLE_ID}\n"));
     hash.update(fs::read(source.join(PLIST))?);
     let meta = source.join(BIN).metadata()?;
     let ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
@@ -129,19 +129,25 @@ fn stamp(source: &Path) -> Result<String> {
         .collect())
 }
 
-fn version(app: &Path) -> Result<()> {
+pub fn parse_blender_cli_version(output: &str) -> Result<BlenderVersion> {
+    let candidate = output
+        .lines()
+        .find_map(|line| line.strip_prefix("Blender ").map(str::trim))
+        .ok_or("could not detect Blender version; requires Blender >=5.3.1, <5.4.0")?;
+    if !is_supported_blender_version(candidate) {
+        return Err("unsupported Blender version; requires Blender >=5.3.1, <5.4.0".into());
+    }
+    candidate
+        .parse()
+        .map_err(|_| "unsupported Blender version; requires Blender >=5.3.1, <5.4.0".into())
+}
+
+fn detect_version(app: &Path) -> Result<BlenderVersion> {
     let text = run_for(
         Command::new(app.join(BIN)).arg("--version"),
         Duration::from_secs(30),
     )?;
-    if !text.lines().any(|s| {
-        s.strip_prefix("Blender ")
-            .and_then(|v| v.split_whitespace().next())
-            == Some(EXPECTED_BLENDER_VERSION)
-    }) {
-        return Err("Blender version does not match the worker protocol".into());
-    }
-    Ok(())
+    parse_blender_cli_version(&text)
 }
 
 fn independent(source: &Path, app: &Path) -> Result<()> {
@@ -163,7 +169,7 @@ fn independent(source: &Path, app: &Path) -> Result<()> {
     Ok(())
 }
 
-fn verify(app: &Path) -> Result<String> {
+fn verify(app: &Path, expected_version: &BlenderVersion) -> Result<String> {
     run(Command::new("/usr/bin/codesign").arg("--verify").arg(app))?;
     let id = run(Command::new("/usr/bin/plutil")
         .args(["-extract", "CFBundleIdentifier", "raw"])
@@ -182,7 +188,7 @@ fn verify(app: &Path) -> Result<String> {
         hash.update(buffer.get(..n).ok_or("invalid read length")?);
     }
     Ok(format!(
-        "{EXPECTED_BLENDER_VERSION}\n{BUNDLE_ID}\n{}\n",
+        "{expected_version}\n{BUNDLE_ID}\n{}\n",
         brender_worker::hex(&hash.finalize())
     ))
 }
@@ -243,6 +249,7 @@ pub struct MetalBlenderApp {
     source: PathBuf,
     state: PathBuf,
     cache: PathBuf,
+    blender_version: BlenderVersion,
     stamp: String,
 }
 
@@ -269,14 +276,21 @@ impl MetalBlenderApp {
         }
         let guard = lock(&root.join(format!("{BUNDLE_ID}.lock")))?;
         private_dir(&state)?;
-        let stamp = stamp(&source)?;
+        let blender_version = detect_version(&source)?;
+        let stamp = stamp(&source, &blender_version)?;
         Ok(Self {
             _lock: guard,
             source,
             state,
             cache,
+            blender_version,
             stamp,
         })
+    }
+
+    #[must_use]
+    pub fn blender_version(&self) -> &BlenderVersion {
+        &self.blender_version
     }
 
     fn app(&self) -> PathBuf {
@@ -289,13 +303,15 @@ impl MetalBlenderApp {
     pub fn prepare_app(&self) -> Result<PathBuf> {
         let staging = self.state.join("staging");
         sweep(&staging)?;
-        version(&self.source)?;
+        if detect_version(&self.source)? != self.blender_version {
+            return Err("source Blender changed during preparation".into());
+        }
         self.clean_cache()?;
         let target = self.app();
         let ready = target.with_extension("ready");
         if let Ok(marker) = fs::read_to_string(&ready)
             && independent(&self.source, &target).is_ok()
-            && verify(&target).is_ok_and(|actual| actual == marker)
+            && verify(&target, &self.blender_version).is_ok_and(|actual| actual == marker)
         {
             return Ok(target);
         }
@@ -320,9 +336,11 @@ impl MetalBlenderApp {
         run(Command::new("/usr/bin/codesign")
             .args(["--force", "--sign", "-"])
             .arg(staged))?;
-        let marker = verify(staged)?;
-        version(staged)?;
-        if stamp(&self.source)? != self.stamp {
+        let marker = verify(staged, &self.blender_version)?;
+        if detect_version(staged)? != self.blender_version {
+            return Err("staged Blender version changed during preparation".into());
+        }
+        if stamp(&self.source, &self.blender_version)? != self.stamp {
             return Err("source Blender changed during preparation".into());
         }
         erase(target)?;
@@ -426,10 +444,12 @@ impl MetalBlenderApp {
         self.prepare_cache(source).await?;
         let staged = Staged::new(source)?;
         let app = self.app();
+        let version = self.blender_version.to_string();
         let shared = Arc::new(self);
         let cleanup = shared.clone();
         Ok(RunnerConfig {
             executable: app.join(BIN),
+            version: Some(version),
             required_device: Some(brender_protocol::runner::Device::Metal),
             script: staged.entry.clone(),
             wrap_command: Some(Arc::new(move |command, workspace, scenes| {

@@ -390,3 +390,84 @@ fn placed_requests_reject_unknown_fields_despite_shared_placement() -> TestResul
     )?;
     rejects::<RetryRequest>(json!({"auto":null}), "boolean")
 }
+
+#[test]
+fn blender_version_range_helpers_enforce_canonical_bounds() {
+    use brender_protocol::{
+        EXPECTED_BLENDER_VERSION, is_supported_blender_version, metal_image_version_key,
+        parse_blender_semver,
+    };
+
+    assert_eq!(parse_blender_semver("0.0.0"), Some((0, 0, 0)));
+    assert_eq!(parse_blender_semver("5.3.1"), Some((5, 3, 1)));
+    assert_eq!(parse_blender_semver("5.3.2"), Some((5, 3, 2)));
+    assert_eq!(parse_blender_semver("5.3.10"), Some((5, 3, 10)));
+    for malformed in ["5.03.1", "5.3.01", "5.3", "5.3.1.0", "5.3.2 Alpha", ""] {
+        assert_eq!(parse_blender_semver(malformed), None, "{malformed}");
+    }
+    for supported in ["5.3.1", "5.3.2", "5.3.10"] {
+        assert!(is_supported_blender_version(supported), "{supported}");
+        assert_eq!(metal_image_version_key(supported), EXPECTED_BLENDER_VERSION);
+    }
+    for unsupported in [
+        "5.3.0",
+        "5.4.0",
+        "4.5.9",
+        "6.0.0",
+        "5.03.1",
+        "5.3.01",
+        "5.3",
+        "5.3.1.0",
+        "5.3.2 Alpha",
+    ] {
+        assert!(!is_supported_blender_version(unsupported), "{unsupported}");
+        assert_eq!(metal_image_version_key(unsupported), unsupported);
+    }
+}
+
+#[test]
+fn parse_ready_line_supported_accepts_patch_range_and_rejects_others() {
+    use brender_protocol::runner::{RunnerFailure, parse_ready_line_supported};
+
+    for supported in ["5.3.1", "5.3.2", "5.3.10"] {
+        let line =
+            format!("{{\"event\":\"ready\",\"protocol\":1,\"blender_version\":\"{supported}\"}}\n");
+        let ready = parse_ready_line_supported(line.as_bytes());
+        assert!(
+            matches!(ready, Ok(ev) if ev.blender_version.as_ref() == supported),
+            "{supported}"
+        );
+    }
+    for unsupported in [
+        "5.3.0",
+        "5.4.0",
+        "4.5.9",
+        "6.0.0",
+        "5.03.1",
+        "5.3.01",
+        "5.3",
+        "5.3.1.0",
+        "5.3.2 Alpha",
+    ] {
+        let line = format!(
+            "{{\"event\":\"ready\",\"protocol\":1,\"blender_version\":\"{unsupported}\"}}\n"
+        );
+        assert_eq!(
+            parse_ready_line_supported(line.as_bytes()),
+            Err(RunnerFailure::BlenderCrashed),
+            "{unsupported}"
+        );
+    }
+    assert_eq!(
+        parse_ready_line_supported(
+            b"{\"event\":\"other\",\"protocol\":1,\"blender_version\":\"5.3.2\"}\n"
+        ),
+        Err(RunnerFailure::BlenderCrashed)
+    );
+    assert_eq!(
+        parse_ready_line_supported(
+            b"{\"event\":\"ready\",\"protocol\":2,\"blender_version\":\"5.3.2\"}\n"
+        ),
+        Err(RunnerFailure::BlenderCrashed)
+    );
+}

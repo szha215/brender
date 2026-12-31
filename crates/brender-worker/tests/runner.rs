@@ -34,9 +34,25 @@ async fn metal_worker_refuses_cpu_assignment_before_launch() -> Test {
 #[tokio::test]
 async fn rejects_incompatible_or_oversized_handshake() -> Test {
     let dir = tempfile::tempdir()?;
-    for mode in ["version", "oversize"] {
+    for mode in ["version", "version_540", "oversize"] {
         assert!(matches!(start(mode, dir.path()).await, Err(Error::Runner)));
     }
+    let runner = start("version_532", dir.path()).await?;
+    assert_eq!(runner.blender_version().as_ref(), "5.3.2");
+    runner.quit().await?;
+
+    let mut pinned = fake("version_532", &dir.path().join("probe"));
+    pinned.version = Some("5.3.1".into());
+    assert!(matches!(
+        BlenderProcess::start_in(&pinned, Device::Metal, dir.path()).await,
+        Err(Error::Runner)
+    ));
+    let mut bad_pin = fake("version", &dir.path().join("probe"));
+    bad_pin.version = Some("5.3.0".into());
+    assert!(matches!(
+        BlenderProcess::start_in(&bad_pin, Device::Metal, dir.path()).await,
+        Err(Error::Runner)
+    ));
     Ok(())
 }
 

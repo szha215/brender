@@ -1,6 +1,6 @@
 use brender_host::{
     Error,
-    metal_app::{MetalBlenderApp, validate_state_dir},
+    metal_app::{MetalBlenderApp, parse_blender_cli_version, validate_state_dir},
     metal_image_digest,
     orphan::{ProcessIdentity, Ps, cleanup_orphan, record_pid},
     runner_files::{locate_runner, stage_runner},
@@ -108,10 +108,46 @@ fn runner_is_staged_read_only_without_following_scripts() -> Test {
 
 #[test]
 fn metal_image_matches_protocol_four_vector() {
-    assert_eq!(
-        metal_image_digest("5.3.1", 4),
-        "sha256:b417836c722732d675a2df731ccd8624858e29c77bd3bd969272e46d8013f235"
-    );
+    let expected = "sha256:b417836c722732d675a2df731ccd8624858e29c77bd3bd969272e46d8013f235";
+    assert_eq!(metal_image_digest("5.3.1", 4), expected);
+    assert_eq!(metal_image_digest("5.3.2", 4), expected);
+    assert_eq!(metal_image_digest("5.3.10", 4), expected);
+    for unsupported in ["5.3.0", "5.4.0", "4.0.0", "5.03.1"] {
+        assert_ne!(
+            metal_image_digest(unsupported, 4),
+            expected,
+            "{unsupported}"
+        );
+    }
+    assert_ne!(metal_image_digest("5.3.2", 5), expected);
+}
+
+#[test]
+fn parse_blender_cli_version_enforces_supported_range() -> Test {
+    for (output, expected) in [
+        ("Blender 5.3.1\n\tbuild date: 2026-01-01\n", "5.3.1"),
+        ("Blender 5.3.2\n", "5.3.2"),
+        ("Warning: check\nBlender 5.3.10\r\n", "5.3.10"),
+    ] {
+        assert_eq!(parse_blender_cli_version(output)?.as_ref(), expected);
+    }
+    for rejected in [
+        "Blender 5.3.0\n",
+        "Blender 5.4.0\n",
+        "Blender 5.3.2 Alpha\n",
+        "Blender 5.03.1\n",
+        "Blender 5.3.01\n",
+        "no version line\n",
+    ] {
+        assert!(
+            matches!(
+                parse_blender_cli_version(rejected),
+                Err(Error::Invalid(msg)) if msg.contains(">=5.3.1, <5.4.0")
+            ),
+            "{rejected}"
+        );
+    }
+    Ok(())
 }
 
 struct Live(Child);

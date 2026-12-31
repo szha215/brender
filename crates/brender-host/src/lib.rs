@@ -18,7 +18,8 @@ pub const HARD_DEADLINE_GRACE_SECONDS: u64 = 60;
 
 #[must_use]
 pub fn metal_image_digest(blender_version: &str, worker_protocol: u32) -> String {
-    let image = format!("metal\nblender={blender_version}\nprotocol={worker_protocol}\n");
+    let key = brender_protocol::metal_image_version_key(blender_version);
+    let image = format!("metal\nblender={key}\nprotocol={worker_protocol}\n");
     format!("sha256:{}", brender_worker::hex(&Sha256::digest(image)))
 }
 

@@ -357,7 +357,9 @@ impl Session<'_> {
         let RunnerResult::Render(rendered) = reply else {
             return Err(Error::Runner);
         };
-        let size = self.worker.check(&rendered.used, render)?;
+        let size = self
+            .worker
+            .check(&rendered.used, render, self.runner.blender_version())?;
         let file = picture::picture(
             path.clone(),
             self.runner.owner(),

@@ -5,7 +5,11 @@ use brender_host::{
     runner::{Clock, HostConfig, Spawn, Worker, run_with},
     state::{helper_lock, set_locally_paused},
 };
-use brender_protocol::{host::HostTakeAnswer, types::UtcTime};
+use brender_protocol::{
+    EXPECTED_BLENDER_VERSION,
+    host::HostTakeAnswer,
+    types::{BlenderVersion, UtcTime},
+};
 use rustix::process::Pid;
 use serde_json::{Value, json};
 use std::{cell::Cell, fs, io, rc::Rc, time::Duration};
@@ -82,6 +86,7 @@ struct Events {
     spawned: Cell<u32>,
     stopped: Cell<Option<Duration>>,
     finish: Option<Duration>,
+    blender_version: Option<&'static str>,
 }
 #[derive(Clone)]
 struct Fake(Rc<Events>);
@@ -113,12 +118,16 @@ impl ProcessIdentity for Identity {
 
 impl Spawn for Fake {
     type Child = Self;
-    fn prepare(&mut self, c: &HostConfig) -> impl Future<Output = brender_host::Result<()>> {
+    fn prepare(
+        &mut self,
+        c: &HostConfig,
+    ) -> impl Future<Output = brender_host::Result<BlenderVersion>> {
         assert!(!c.state_dir.join("worker-mac.pid").exists());
         assert!(
             matches!(helper_lock(&c.state_dir,&c.pool),Err(Error::Io(e)) if e.kind()==io::ErrorKind::WouldBlock)
         );
-        std::future::ready(Ok(()))
+        let version = self.0.blender_version.unwrap_or(EXPECTED_BLENDER_VERSION);
+        std::future::ready(version.parse().map_err(Into::into))
     }
     fn spawn(&mut self, _: &HostConfig, order: &HostTakeAnswer) -> brender_host::Result<Self> {
         assert_eq!(order.execution_id.as_ref(), "work");
@@ -239,6 +248,14 @@ async fn serve(
 }
 
 async fn replay(script: Vec<Reply>, finish: Option<u64>) -> Test<Trace> {
+    replay_with_version(script, finish, None).await
+}
+
+async fn replay_with_version(
+    script: Vec<Reply>,
+    finish: Option<u64>,
+    blender_version: Option<&'static str>,
+) -> Test<Trace> {
     let dir = tempfile::tempdir()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let key = format!("host_aaaaaaaaaaaa_{}", "b".repeat(64));
@@ -255,6 +272,7 @@ async fn replay(script: Vec<Reply>, finish: Option<u64>) -> Test<Trace> {
     };
     let fake = Fake(Rc::new(Events {
         finish: finish.map(Duration::from_millis),
+        blender_version,
         ..Events::default()
     }));
     let session = dir.path().join("session-mac.json");
@@ -591,5 +609,32 @@ async fn recent_work_keeps_short_cadence_on_lost_take_but_not_lost_poll() -> Tes
         [0, 0, 250, 250, 250, 1750, 7750, 7750, 7750, 7750, 7750]
     );
     trace.result?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn supported_patch_host_polls_own_version_and_accepts_canonical_digest() -> Test {
+    let trace = replay_with_version(
+        vec![pending(), take(), ended(), idle(), bye()],
+        Some(250),
+        Some("5.3.2"),
+    )
+    .await?;
+    assert_eq!(trace.spawned, 1);
+    assert_eq!(trace.field(0, "blender_version")?, "5.3.2");
+    assert_eq!(trace.field(1, "blender_version")?, "5.3.2");
+    assert!(trace.field(2, "started_at")?.is_string());
+    trace.result?;
+
+    let rejected = replay_with_version(
+        vec![pending(), take(), ended(), bye()],
+        Some(250),
+        Some("5.4.0"),
+    )
+    .await?;
+    assert_eq!(rejected.spawned, 0);
+    assert_eq!(rejected.field(0, "blender_version")?, "5.4.0");
+    assert!(rejected.field(2, "started_at")?.is_null());
+    rejected.result?;
     Ok(())
 }
