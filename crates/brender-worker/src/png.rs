@@ -4,9 +4,9 @@ use std::{
 };
 
 use brender_protocol::types::Dimension;
-use png::{BitDepth, ColorType, Decoder, Encoder};
+use png::{BitDepth, ColorType, Decoder, DeflateCompression, Encoder, Filter};
 use tempfile::NamedTempFile;
-use webp_turbo::{DecodeLimits, EncodeOptions, MAX_DIMENSION, PixelFormat, Pixels};
+use webp_turbo::{EncodeOptions, MAX_DIMENSION, PixelFormat, Pixels};
 
 use crate::{Error, Result};
 
@@ -129,7 +129,8 @@ pub fn repack(mut data: NamedTempFile, [width, height]: [u32; 2]) -> Result<Name
     let mut encoder = Encoder::new(&mut out, width, height);
     encoder.set_color(color);
     encoder.set_depth(frame.bit_depth);
-    encoder.set_compression(png::Compression::Fast);
+    encoder.set_deflate_compression(DeflateCompression::Level(1));
+    encoder.set_filter(Filter::Adaptive);
     let mut writer = encoder.write_header().map_err(|_| Error::Picture)?;
     writer
         .write_image_data(&packed)
@@ -232,15 +233,113 @@ pub fn encode_webp(mut data: NamedTempFile, [width, height]: [u32; 2]) -> Result
         WebpPixels::Rgba(rgba) => webp_turbo::encode_rgba8(rgba, width, height, &options),
     }
     .map_err(|_| Error::Picture)?;
-    if encoded.get(..4) != Some(b"RIFF") || encoded.get(8..12) != Some(b"WEBP") {
-        return Err(Error::Picture);
-    }
-    let decoded =
-        webp_turbo::read(&encoded, DecodeLimits::default()).map_err(|_| Error::Picture)?;
-    if (decoded.width(), decoded.height()) != (width, height) {
+    if webp_dimensions(&encoded) != Some([width, height]) {
         return Err(Error::Picture);
     }
     let mut out = NamedTempFile::new()?;
     out.write_all(&encoded)?;
     Ok(out)
+}
+
+#[must_use]
+pub fn webp_dimensions(data: &[u8]) -> Option<[u32; 2]> {
+    if data.len() < 20 || data.get(..4) != Some(b"RIFF") || data.get(8..12) != Some(b"WEBP") {
+        return None;
+    }
+    let riff_size = u32::from_le_bytes(*data.get(4..8)?.first_chunk()?);
+    if u64::from(riff_size).checked_add(8)? != u64::try_from(data.len()).ok()? {
+        return None;
+    }
+    let (tag, payload, next_offset) = read_riff_chunk(data, 12)?;
+    match tag {
+        b"VP8 " => (next_offset == data.len())
+            .then(|| parse_vp8_dimensions(payload))
+            .flatten(),
+        b"VP8L" => (next_offset == data.len())
+            .then(|| parse_vp8l_dimensions(payload))
+            .flatten(),
+        b"VP8X" => parse_vp8x_container(data, payload, next_offset),
+        _ => None,
+    }
+}
+
+fn read_riff_chunk(data: &[u8], offset: usize) -> Option<(&[u8], &[u8], usize)> {
+    let header_end = offset.checked_add(8)?;
+    let tag = data.get(offset..offset.checked_add(4)?)?;
+    let size_bytes = data
+        .get(offset.checked_add(4)?..header_end)?
+        .first_chunk()?;
+    let chunk_size = usize::try_from(u32::from_le_bytes(*size_bytes)).ok()?;
+    let payload_end = header_end.checked_add(chunk_size)?;
+    let payload = data.get(header_end..payload_end)?;
+    let next_offset = if chunk_size % 2 == 1 {
+        if data.get(payload_end) != Some(&0) {
+            return None;
+        }
+        payload_end.checked_add(1)?
+    } else {
+        payload_end
+    };
+    Some((tag, payload, next_offset))
+}
+
+fn parse_vp8_dimensions(payload: &[u8]) -> Option<[u32; 2]> {
+    if payload.len() < 10 || payload.first().copied()? & 1 != 0 {
+        return None;
+    }
+    if payload.get(3..6) != Some(&[0x9d, 0x01, 0x2a]) {
+        return None;
+    }
+    let w = u32::from(u16::from_le_bytes(*payload.get(6..8)?.first_chunk()?) & 0x3fff);
+    let h = u32::from(u16::from_le_bytes(*payload.get(8..10)?.first_chunk()?) & 0x3fff);
+    (w > 0 && h > 0).then_some([w, h])
+}
+
+fn parse_vp8l_dimensions(payload: &[u8]) -> Option<[u32; 2]> {
+    if payload.len() < 5 || payload.first().copied() != Some(0x2f) {
+        return None;
+    }
+    let bits = u32::from_le_bytes(*payload.get(1..5)?.first_chunk()?);
+    if (bits >> 29) != 0 {
+        return None;
+    }
+    let w = (bits & 0x3fff) + 1;
+    let h = ((bits >> 14) & 0x3fff) + 1;
+    Some([w, h])
+}
+
+fn parse_vp8x_container(data: &[u8], payload: &[u8], mut offset: usize) -> Option<[u32; 2]> {
+    if payload.len() != 10
+        || payload.first().copied()? & 0xc3 != 0
+        || payload.get(1..4) != Some(&[0, 0, 0])
+    {
+        return None;
+    }
+    let [w0, w1, w2, h0, h1, h2] = *payload.get(4..10)?.first_chunk()?;
+    let w = u32::from_le_bytes([w0, w1, w2, 0]).checked_add(1)?;
+    let h = u32::from_le_bytes([h0, h1, h2, 0]).checked_add(1)?;
+    if u64::from(w).checked_mul(u64::from(h))? > u64::from(u32::MAX) {
+        return None;
+    }
+    let mut has_bitstream = false;
+    while offset < data.len() {
+        let (tag, sub_payload, next_offset) = read_riff_chunk(data, offset)?;
+        match tag {
+            b"VP8 " => {
+                if has_bitstream || parse_vp8_dimensions(sub_payload)? != [w, h] {
+                    return None;
+                }
+                has_bitstream = true;
+            }
+            b"VP8L" => {
+                if has_bitstream || parse_vp8l_dimensions(sub_payload)? != [w, h] {
+                    return None;
+                }
+                has_bitstream = true;
+            }
+            _ => {}
+        }
+        offset = next_offset;
+    }
+    has_bitstream.then_some([w, h])
 }

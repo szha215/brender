@@ -158,6 +158,7 @@ pub async fn read_scene(
 }
 
 const MAX_ZSTD_CHUNK_WIRE_BYTES: u64 = 1_048_576 + 65_536;
+const GCS_CHUNK_PLAN_CONCURRENCY: usize = 16;
 
 pub async fn plan_scene_chunks(
     State(services): State<Services>,
@@ -231,18 +232,66 @@ async fn find_missing_gcs_chunks(
     chunks: Vec<brender_protocol::client::SceneChunkRef>,
 ) -> ServerResult<Vec<Sha256>> {
     let mut seen = HashSet::new();
-    let mut missing = Vec::new();
-    for chunk in chunks {
-        if seen.insert(chunk.sha256.clone())
-            && !services
-                .blobs
-                .has_chunk_async(project_id, chunk.sha256.as_ref())
-                .await?
-        {
-            missing.push(chunk.sha256);
+    let unique: Vec<Sha256> = chunks
+        .into_iter()
+        .filter_map(|chunk| seen.insert(chunk.sha256.clone()).then_some(chunk.sha256))
+        .collect();
+    let mut missing_flags = vec![false; unique.len()];
+    let mut join_set = tokio::task::JoinSet::new();
+    let mut next_spawn = 0usize;
+    fill_chunk_stat_tasks(
+        &mut join_set,
+        &mut next_spawn,
+        services,
+        project_id,
+        &unique,
+    );
+    while let Some(joined) = join_set.join_next().await {
+        let Ok((idx, Ok(exists))) = joined else {
+            join_set.abort_all();
+            return Err(match joined {
+                Ok((_, Err(err))) => err,
+                Ok((_, Ok(_))) | Err(_) => ApiError::unavailable().into(),
+            });
+        };
+        if !exists && let Some(slot) = missing_flags.get_mut(idx) {
+            *slot = true;
         }
+        fill_chunk_stat_tasks(
+            &mut join_set,
+            &mut next_spawn,
+            services,
+            project_id,
+            &unique,
+        );
     }
-    Ok(missing)
+    Ok(unique
+        .into_iter()
+        .zip(missing_flags)
+        .filter_map(|(sha, is_missing)| is_missing.then_some(sha))
+        .collect())
+}
+
+fn fill_chunk_stat_tasks(
+    join_set: &mut tokio::task::JoinSet<(usize, ServerResult<bool>)>,
+    next_spawn: &mut usize,
+    services: &Services,
+    project_id: &str,
+    unique: &[Sha256],
+) {
+    while join_set.len() < GCS_CHUNK_PLAN_CONCURRENCY
+        && let Some(sha) = unique.get(*next_spawn)
+    {
+        let idx = *next_spawn;
+        *next_spawn += 1;
+        let svc = services.clone();
+        let pid = project_id.to_owned();
+        let sha_str = sha.to_string();
+        join_set.spawn(async move {
+            let res = svc.blobs.has_chunk_async(&pid, &sha_str).await;
+            (idx, res)
+        });
+    }
 }
 
 fn find_missing_local_chunks(

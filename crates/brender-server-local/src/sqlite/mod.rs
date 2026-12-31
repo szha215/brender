@@ -8,8 +8,8 @@ use brender_core::{
     ledger,
     models::{
         ApiKey, BillDay, BillLine, Chunk, Command, Controls, Correction, Decision, HostState, Job,
-        JobSpec, LedgerEntry, Outcome, PeriodTotals, Pool, Project, Record, Scene, Session,
-        UtcTime, Work, Worker, WorkerState,
+        LedgerEntry, Outcome, PeriodTotals, Pool, Project, Record, Scene, Session, UtcTime, Work,
+        Worker, WorkerState,
     },
     scheduler::Snapshot,
     settings::{Backend, Settings},
@@ -359,6 +359,44 @@ impl SqliteState {
         })
     }
 
+    pub fn read_pools_view(
+        &self,
+        now: UtcTime,
+        project_id: Option<&str>,
+    ) -> ServerResult<brender_cloud::firestore::PoolsView> {
+        let (day_key, month_key) = ledger::periods_of(now, &self.settings.time_zone)?;
+        self.reading(|tx| {
+            let controls = tx.get::<Controls>(ONLY)?.ok_or_else(|| {
+                ServerError::StoreUnavailable("deployment not initialized".into())
+            })?;
+            let (day, month) = tx.periods(&day_key, &month_key)?;
+            let mut pools = Vec::new();
+            let mut hosts = Vec::new();
+            for p in &self.settings.pools {
+                if let Some(pool) = tx.get::<Pool>(&p.pool_id)? {
+                    pools.push(pool);
+                }
+                if p.backend == Backend::Metal
+                    && let Some(host) = tx.get::<HostState>(&p.pool_id)?
+                {
+                    hosts.push(host);
+                }
+            }
+            let project = match project_id {
+                Some(id) => tx.get::<Project>(id)?,
+                None => None,
+            };
+            Ok(brender_cloud::firestore::PoolsView {
+                controls,
+                day,
+                month,
+                pools,
+                hosts,
+                project,
+            })
+        })
+    }
+
     pub fn scheduler_snapshot(&self, now: UtcTime) -> ServerResult<Snapshot> {
         let (day_key, month_key) = ledger::periods_of(now, &self.settings.time_zone)?;
         self.reading(|tx| {
@@ -379,12 +417,6 @@ impl SqliteState {
                 }
             }
             let mut jobs: Vec<Job> = tx.select_open()?;
-            let mut specs = Vec::with_capacity(jobs.len());
-            for job in &jobs {
-                if let Some(spec) = tx.get::<JobSpec>(&job.job_id)? {
-                    specs.push(spec);
-                }
-            }
             let mut sessions: Vec<Session> = tx.select_open()?;
             let mut workers: Vec<Worker> = tx.select_open()?;
             let chunks: Vec<Chunk> = tx.select_open()?;
@@ -397,7 +429,7 @@ impl SqliteState {
                 hosts,
                 workers,
                 jobs,
-                specs,
+                specs: Vec::new(),
                 chunks,
                 sessions,
                 scenes: Vec::new(),

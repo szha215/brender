@@ -13,6 +13,7 @@ use md5::Digest;
 use rustix::fs::{Mode, OFlags, open, openat};
 use tempfile::NamedTempFile;
 
+pub use crate::png::webp_dimensions;
 use crate::{Error, Result, hex, png};
 
 const MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;

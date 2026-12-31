@@ -7,8 +7,8 @@ use brender_core::{
     ledger,
     models::{
         ApiKey, BillDay, BillLine, Chunk, Command, Controls, Correction, Decision, HostState, Job,
-        JobSpec, LedgerEntry, Outcome, PeriodTotals, Pool, Project, Record, Session, UtcTime, Work,
-        Worker, WorkerState,
+        LedgerEntry, Outcome, PeriodTotals, Pool, Project, Record, Session, UtcTime, Work, Worker,
+        WorkerState,
     },
     scheduler::Snapshot,
     settings::{Backend, Settings},
@@ -20,7 +20,7 @@ use thiserror::Error;
 use tokio::sync::Mutex;
 
 use crate::google_auth::GoogleAuth;
-use crate::http::{build_client, read_bounded, validate_endpoint};
+use crate::http::{read_bounded, shared_cloud_client, validate_endpoint};
 
 pub mod codec;
 pub mod ops;
@@ -36,7 +36,6 @@ pub use records::{DueCleanup, Page, RecordMeta};
 use records::{ONLY, doc_id, microseconds, page_token, parse_page_token, row_of};
 
 pub const DEFAULT_API_BASE: &str = "https://firestore.googleapis.com/v1";
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 const ONE_TRY_TIMEOUT: Duration = Duration::from_secs(2);
 const PATIENCE_DURATION: Duration = Duration::from_secs(30);
@@ -83,11 +82,20 @@ pub struct FirestoreState {
     api_base: String,
     auth: GoogleAuth,
     http: Client,
-    one_try_http: Client,
     write_queue: Arc<Mutex<()>>,
     patience: Duration,
     initial_pause: Duration,
     max_pause: Duration,
+}
+
+#[derive(Clone, Debug)]
+pub struct PoolsView {
+    pub controls: Controls,
+    pub day: PeriodTotals,
+    pub month: PeriodTotals,
+    pub pools: Vec<Pool>,
+    pub hosts: Vec<HostState>,
+    pub project: Option<Project>,
 }
 
 pub struct FsTx {
@@ -96,6 +104,11 @@ pub struct FsTx {
 }
 
 impl FsTx {
+    #[must_use]
+    pub fn document_name(&self, kind: &str, key: &str) -> String {
+        self.store.document_name(kind, key)
+    }
+
     pub async fn get<R: RecordMeta>(&self, key: &str) -> Result<Option<R>, FirestoreError> {
         let mut results = self.get_many::<R>(&[key]).await?;
         Ok(results.pop().flatten())
@@ -107,6 +120,16 @@ impl FsTx {
     ) -> Result<Vec<Option<R>>, FirestoreError> {
         self.store
             .load_typed(keys, Some(&self.tx_id))
+            .await
+            .map_err(tx_err_to_fs)
+    }
+
+    pub async fn batch_get_raw(
+        &self,
+        doc_names: &[String],
+    ) -> Result<BTreeMap<String, Option<FsDocument>>, FirestoreError> {
+        self.store
+            .batch_get_raw(doc_names, Some(&self.tx_id))
             .await
             .map_err(tx_err_to_fs)
     }
@@ -212,10 +235,7 @@ impl FirestoreState {
                 )
             })?;
         validate_endpoint(api_base, false).map_err(|e| FirestoreError::Config(e.to_string()))?;
-        let http = build_client(CONNECT_TIMEOUT, CALL_TIMEOUT)
-            .map_err(|e| FirestoreError::Config(e.to_string()))?;
-        let one_try_http = build_client(CONNECT_TIMEOUT.min(ONE_TRY_TIMEOUT), ONE_TRY_TIMEOUT)
-            .map_err(|e| FirestoreError::Config(e.to_string()))?;
+        let http = shared_cloud_client().map_err(|e| FirestoreError::Config(e.to_string()))?;
         let database = format!("{}/{project}/databases/{db}", "projects");
         let documents_root = format!("{database}/documents");
         Ok(Self {
@@ -224,7 +244,6 @@ impl FirestoreState {
             api_base: api_base.trim_end_matches('/').to_owned(),
             auth,
             http,
-            one_try_http,
             write_queue: Arc::new(Mutex::new(())),
             patience: PATIENCE_DURATION,
             initial_pause: INITIAL_PAUSE,
@@ -372,21 +391,9 @@ impl FirestoreState {
         let tx_id = self.begin_transaction(true).await?;
         let tx = FsTx {
             store: self.clone(),
-            tx_id: tx_id.clone(),
+            tx_id,
         };
-        match work(tx).await {
-            Ok(value) => {
-                if let Err(err) = self.commit_transaction(&tx_id, Vec::new()).await {
-                    self.rollback_quietly(&tx_id).await;
-                    return Err(err);
-                }
-                Ok(value)
-            }
-            Err(err) => {
-                self.rollback_quietly(&tx_id).await;
-                Err(TxErr::from(err))
-            }
-        }
+        work(tx).await.map_err(TxErr::from)
     }
 
     async fn repeat<T, F, Fut>(&self, mut attempt: F) -> Result<T, FirestoreError>
@@ -457,7 +464,7 @@ impl FirestoreState {
         for record in records {
             let row = row_of(record)?;
             let name = self.document_name(row.kind, &row.key);
-            let fields = encode_row(&row)?;
+            let fields = encode_row(row)?;
             writes.push(WriteOp {
                 update: UpdateDoc { name, fields },
             });
@@ -584,13 +591,15 @@ impl FirestoreState {
         one_try: bool,
     ) -> Result<Vec<u8>, TxErr> {
         let token = self.bearer().await?;
-        let client = if one_try {
-            &self.one_try_http
+        let timeout = if one_try {
+            ONE_TRY_TIMEOUT
         } else {
-            &self.http
+            CALL_TIMEOUT
         };
-        let resp = client
+        let resp = self
+            .http
             .post(url)
+            .timeout(timeout)
             .bearer_auth(token)
             .json(body)
             .send()
@@ -703,8 +712,8 @@ impl FirestoreState {
             let entries_q = entries_q.clone();
             let corrs_q = corrs_q.clone();
             async move {
-                let entry_docs = tx.query_raw(&entries_q).await?;
-                let corr_docs = tx.query_raw(&corrs_q).await?;
+                let (entry_docs, corr_docs) =
+                    tokio::try_join!(tx.query_raw(&entries_q), tx.query_raw(&corrs_q))?;
                 Ok((
                     oldest_first::<LedgerEntry>(&entry_docs)?,
                     oldest_first::<Correction>(&corr_docs)?,
@@ -803,6 +812,51 @@ impl FirestoreState {
         Ok(out)
     }
 
+    pub async fn read_pools_view(
+        &self,
+        now: UtcTime,
+        project_id: Option<&str>,
+    ) -> Result<PoolsView, FirestoreError> {
+        let (day_key, month_key) = ledger::periods_of(now, &self.settings.time_zone)
+            .map_err(|_| FirestoreError::Config("invalid time_zone".into()))?;
+        let pool_ids: Vec<String> = self
+            .settings
+            .pools
+            .iter()
+            .map(|p| p.pool_id.clone())
+            .collect();
+        let metal_ids: Vec<String> = self
+            .settings
+            .pools
+            .iter()
+            .filter(|p| p.backend == Backend::Metal)
+            .map(|p| p.pool_id.clone())
+            .collect();
+        let mut doc_names =
+            base_snapshot_doc_names(self, &day_key, &month_key, &pool_ids, &metal_ids);
+        let project_doc = project_id.map(|id| self.document_name(Project::KIND, id));
+        if let Some(ref name) = project_doc {
+            doc_names.push(name.clone());
+        }
+        let docs = self
+            .repeat(|| async { self.batch_get_raw(&doc_names, None).await })
+            .await?;
+        let base =
+            decode_base_snapshot_docs(self, &docs, &day_key, &month_key, &pool_ids, &metal_ids)?;
+        let project = match project_doc {
+            Some(name) => decode_optional_doc(&docs, &name)?,
+            None => None,
+        };
+        Ok(PoolsView {
+            controls: base.controls,
+            day: base.day,
+            month: base.month,
+            pools: base.pools,
+            hosts: base.hosts,
+            project,
+        })
+    }
+
     pub async fn scheduler_snapshot(&self, now: UtcTime) -> Result<Snapshot, FirestoreError> {
         let (day_key, month_key) = ledger::periods_of(now, &self.settings.time_zone)
             .map_err(|_| FirestoreError::Config("invalid time_zone".into()))?;
@@ -834,6 +888,86 @@ impl FirestoreState {
     }
 }
 
+fn base_snapshot_doc_names(
+    store: &FirestoreState,
+    day_key: &str,
+    month_key: &str,
+    pool_ids: &[String],
+    metal_ids: &[String],
+) -> Vec<String> {
+    let mut names = Vec::with_capacity(3 + pool_ids.len() + metal_ids.len());
+    names.push(store.document_name(Controls::KIND, ONLY));
+    names.push(store.document_name(PeriodTotals::KIND, day_key));
+    names.push(store.document_name(PeriodTotals::KIND, month_key));
+    for id in pool_ids {
+        names.push(store.document_name(Pool::KIND, id));
+    }
+    for id in metal_ids {
+        names.push(store.document_name(HostState::KIND, id));
+    }
+    names
+}
+
+fn decode_optional_doc<R: RecordMeta>(
+    docs: &BTreeMap<String, Option<FsDocument>>,
+    name: &str,
+) -> Result<Option<R>, FirestoreError> {
+    match docs.get(name) {
+        Some(Some(doc)) => Ok(Some(decode_body(doc)?)),
+        Some(None) => Ok(None),
+        None => Err(FirestoreError::Unavailable("an answer is missing".into())),
+    }
+}
+
+struct BaseSnapshotDocs {
+    controls: Controls,
+    day: PeriodTotals,
+    month: PeriodTotals,
+    pools: Vec<Pool>,
+    hosts: Vec<HostState>,
+}
+
+fn decode_base_snapshot_docs(
+    store: &FirestoreState,
+    docs: &BTreeMap<String, Option<FsDocument>>,
+    day_key: &str,
+    month_key: &str,
+    pool_ids: &[String],
+    metal_ids: &[String],
+) -> Result<BaseSnapshotDocs, FirestoreError> {
+    let controls_name = store.document_name(Controls::KIND, ONLY);
+    let controls: Controls = decode_optional_doc(docs, &controls_name)?
+        .ok_or_else(|| FirestoreError::Unavailable("deployment not initialized".into()))?;
+    let day: PeriodTotals =
+        decode_optional_doc(docs, &store.document_name(PeriodTotals::KIND, day_key))?
+            .unwrap_or_else(|| PeriodTotals::new(day_key.to_owned()));
+    let month: PeriodTotals =
+        decode_optional_doc(docs, &store.document_name(PeriodTotals::KIND, month_key))?
+            .unwrap_or_else(|| PeriodTotals::new(month_key.to_owned()));
+    let mut pools = Vec::with_capacity(pool_ids.len());
+    for id in pool_ids {
+        if let Some(pool) = decode_optional_doc::<Pool>(docs, &store.document_name(Pool::KIND, id))?
+        {
+            pools.push(pool);
+        }
+    }
+    let mut hosts = Vec::with_capacity(metal_ids.len());
+    for id in metal_ids {
+        if let Some(host) =
+            decode_optional_doc::<HostState>(docs, &store.document_name(HostState::KIND, id))?
+        {
+            hosts.push(host);
+        }
+    }
+    Ok(BaseSnapshotDocs {
+        controls,
+        day,
+        month,
+        pools,
+        hosts,
+    })
+}
+
 async fn load_snapshot_in_tx(
     tx: &FsTx,
     day_key: &str,
@@ -842,53 +976,26 @@ async fn load_snapshot_in_tx(
     metal_ids: &[String],
     open_q: &StructuredQuery,
 ) -> Result<Snapshot, FirestoreError> {
-    let controls = tx
-        .get::<Controls>(ONLY)
-        .await?
-        .ok_or_else(|| FirestoreError::Unavailable("deployment not initialized".into()))?;
-    let (day, month) = tx.periods(day_key, month_key).await?;
-    let pool_refs: Vec<&str> = pool_ids.iter().map(String::as_str).collect();
-    let pools: Vec<Pool> = tx
-        .get_many::<Pool>(&pool_refs)
-        .await?
-        .into_iter()
-        .flatten()
-        .collect();
-    let metal_refs: Vec<&str> = metal_ids.iter().map(String::as_str).collect();
-    let hosts: Vec<HostState> = if metal_refs.is_empty() {
-        Vec::new()
-    } else {
-        tx.get_many::<HostState>(&metal_refs)
-            .await?
-            .into_iter()
-            .flatten()
-            .collect()
-    };
-    let open_docs = tx.query_raw(open_q).await?;
+    let base_names = base_snapshot_doc_names(&tx.store, day_key, month_key, pool_ids, metal_ids);
+    let (base_docs, open_docs) =
+        tokio::try_join!(tx.batch_get_raw(&base_names), tx.query_raw(open_q))?;
+    let base = decode_base_snapshot_docs(
+        &tx.store, &base_docs, day_key, month_key, pool_ids, metal_ids,
+    )?;
     let mut jobs: Vec<Job> = oldest_first(&open_docs)?;
-    let job_ids: Vec<&str> = jobs.iter().map(|j| j.job_id.as_str()).collect();
-    let specs: Vec<JobSpec> = if job_ids.is_empty() {
-        Vec::new()
-    } else {
-        tx.get_many::<JobSpec>(&job_ids)
-            .await?
-            .into_iter()
-            .flatten()
-            .collect()
-    };
     let mut sessions: Vec<Session> = oldest_first(&open_docs)?;
     let mut workers: Vec<Worker> = oldest_first(&open_docs)?;
     let chunks: Vec<Chunk> = oldest_first(&open_docs)?;
-    load_extra_snapshot_records(tx, &pools, &mut workers, &mut jobs, &mut sessions).await?;
+    load_extra_snapshot_records(tx, &base.pools, &mut workers, &mut jobs, &mut sessions).await?;
     Ok(Snapshot {
-        controls,
-        day,
-        month,
-        pools,
-        hosts,
+        controls: base.controls,
+        day: base.day,
+        month: base.month,
+        pools: base.pools,
+        hosts: base.hosts,
         workers,
         jobs,
-        specs,
+        specs: Vec::new(),
         chunks,
         sessions,
         scenes: Vec::new(),
@@ -898,23 +1005,11 @@ async fn load_snapshot_in_tx(
     })
 }
 
-async fn load_extra_snapshot_records(
-    tx: &FsTx,
-    pools: &[Pool],
-    workers: &mut Vec<Worker>,
-    jobs: &mut Vec<Job>,
-    sessions: &mut Vec<Session>,
-) -> Result<(), FirestoreError> {
-    let known_workers: BTreeSet<String> = workers.iter().map(|w| w.worker_id.clone()).collect();
-    let to_confirm: BTreeSet<&str> = pools
-        .iter()
-        .flat_map(|p| p.to_confirm.iter().map(String::as_str))
-        .filter(|id| !known_workers.contains(*id))
-        .collect();
-    if !to_confirm.is_empty() {
-        let keys: Vec<&str> = to_confirm.into_iter().collect();
-        workers.extend(tx.get_many::<Worker>(&keys).await?.into_iter().flatten());
-    }
+fn collect_missing_work_refs(
+    workers: &[Worker],
+    jobs: &[Job],
+    sessions: &[Session],
+) -> (Vec<String>, Vec<String>) {
     let known_jobs: BTreeSet<&str> = jobs.iter().map(|j| j.job_id.as_str()).collect();
     let known_sessions: BTreeSet<&str> = sessions.iter().map(|s| s.session_id.as_str()).collect();
     let mut missing_jobs = BTreeSet::new();
@@ -922,23 +1017,96 @@ async fn load_extra_snapshot_records(
     for w in workers.iter().filter(|w| w.state != WorkerState::Settled) {
         match &w.work {
             Work::Job(id) if !known_jobs.contains(id.as_str()) => {
-                missing_jobs.insert(id.as_str());
+                missing_jobs.insert(id.clone());
             }
             Work::Session(id) if !known_sessions.contains(id.as_str()) => {
-                missing_sessions.insert(id.as_str());
+                missing_sessions.insert(id.clone());
             }
             _ => {}
         }
     }
-    if !missing_jobs.is_empty() {
-        let keys: Vec<&str> = missing_jobs.into_iter().collect();
-        jobs.extend(tx.get_many::<Job>(&keys).await?.into_iter().flatten());
-    }
-    if !missing_sessions.is_empty() {
-        let keys: Vec<&str> = missing_sessions.into_iter().collect();
-        sessions.extend(tx.get_many::<Session>(&keys).await?.into_iter().flatten());
+    (
+        missing_jobs.into_iter().collect(),
+        missing_sessions.into_iter().collect(),
+    )
+}
+
+async fn load_extra_snapshot_records(
+    tx: &FsTx,
+    pools: &[Pool],
+    workers: &mut Vec<Worker>,
+    jobs: &mut Vec<Job>,
+    sessions: &mut Vec<Session>,
+) -> Result<(), FirestoreError> {
+    let known_workers: BTreeSet<&str> = workers.iter().map(|w| w.worker_id.as_str()).collect();
+    let to_confirm: Vec<String> = pools
+        .iter()
+        .flat_map(|p| p.to_confirm.iter())
+        .filter(|id| !known_workers.contains(id.as_str()))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let (missing_jobs, missing_sessions) = collect_missing_work_refs(workers, jobs, sessions);
+    let added = fetch_extra_batch(
+        tx,
+        &to_confirm,
+        &missing_jobs,
+        &missing_sessions,
+        jobs,
+        sessions,
+    )
+    .await?;
+    let (extra_jobs, extra_sessions) = collect_missing_work_refs(&added, jobs, sessions);
+    workers.extend(added);
+    if !extra_jobs.is_empty() || !extra_sessions.is_empty() {
+        let _ = fetch_extra_batch(tx, &[], &extra_jobs, &extra_sessions, jobs, sessions).await?;
     }
     Ok(())
+}
+
+async fn fetch_extra_batch(
+    tx: &FsTx,
+    worker_ids: &[String],
+    job_ids: &[String],
+    session_ids: &[String],
+    jobs: &mut Vec<Job>,
+    sessions: &mut Vec<Session>,
+) -> Result<Vec<Worker>, FirestoreError> {
+    let mut doc_names = Vec::with_capacity(worker_ids.len() + job_ids.len() + session_ids.len());
+    for id in worker_ids {
+        doc_names.push(tx.document_name(Worker::KIND, id));
+    }
+    for id in job_ids {
+        doc_names.push(tx.document_name(Job::KIND, id));
+    }
+    for id in session_ids {
+        doc_names.push(tx.document_name(Session::KIND, id));
+    }
+    if doc_names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let docs = tx.batch_get_raw(&doc_names).await?;
+    let mut added_workers = Vec::new();
+    for id in worker_ids {
+        if let Some(w) = decode_optional_doc::<Worker>(&docs, &tx.document_name(Worker::KIND, id))?
+        {
+            added_workers.push(w);
+        }
+    }
+    for id in job_ids {
+        if let Some(j) = decode_optional_doc::<Job>(&docs, &tx.document_name(Job::KIND, id))? {
+            jobs.push(j);
+        }
+    }
+    for id in session_ids {
+        if let Some(s) =
+            decode_optional_doc::<Session>(&docs, &tx.document_name(Session::KIND, id))?
+        {
+            sessions.push(s);
+        }
+    }
+    Ok(added_workers)
 }
 
 fn oldest_first<R: RecordMeta>(docs: &[FsDocument]) -> Result<Vec<R>, FirestoreError> {

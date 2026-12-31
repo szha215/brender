@@ -75,7 +75,15 @@ pub async fn list_pools(
 
 fn build_pools_answer(services: &Services, caller: &Caller) -> ServerResult<PoolsAnswer> {
     let now = services.now();
-    let snap = services.state.scheduler_snapshot(now)?;
+    let view = services.state.read_pools_view(now, caller.project_id())?;
+    let snap = brender_core::scheduler::Snapshot {
+        controls: view.controls,
+        day: view.day,
+        month: view.month,
+        pools: view.pools,
+        hosts: view.hosts,
+        ..Default::default()
+    };
     let money = Money {
         now,
         controls: snap.controls,
@@ -83,7 +91,7 @@ fn build_pools_answer(services: &Services, caller: &Caller) -> ServerResult<Pool
         month: snap.month.clone(),
     };
     let left = limits_left(&services.settings, Some(&money));
-    let default_pool_order = default_order(services, caller)?;
+    let default_pool_order = default_order(services, view.project.as_ref())?;
     let mut pools = Vec::with_capacity(services.settings.pools.len());
     for cfg in &services.settings.pools {
         let status = pool_status(&services.settings, &snap, cfg, now)?;
@@ -120,9 +128,11 @@ fn build_pools_answer(services: &Services, caller: &Caller) -> ServerResult<Pool
     })
 }
 
-fn default_order(services: &Services, caller: &Caller) -> ServerResult<Vec<PoolId>> {
-    if let Some(project_id) = caller.project_id()
-        && let Some(project) = services.state.read_project(project_id)?
+fn default_order(
+    services: &Services,
+    project: Option<&brender_core::models::Project>,
+) -> ServerResult<Vec<PoolId>> {
+    if let Some(project) = project
         && !project.pool_order.is_empty()
     {
         return project
@@ -231,7 +241,7 @@ pub async fn fleet_events(
     } else {
         let proj = project_id.clone();
         let snap = services
-            .blocking(move |svc| svc.fleet_snapshot_for(proj.as_deref()))
+            .blocking(move |svc| svc.fleet_snapshot_and_seed(proj.as_deref()))
             .await?;
         record_hosts(&mut last_hosts, &snap);
         if let Some(ev) = make_sse_event(last_sent_seq, &FleetEvent::Snapshot(snap)) {

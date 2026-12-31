@@ -17,7 +17,10 @@ use brender_core::{
     settings::{Backend, BlobBackend, Settings, StateBackend},
     transitions::pools::fleet_snapshot,
 };
-use brender_protocol::client::fleet::FleetSnapshot;
+use brender_protocol::{
+    client::fleet::{FleetSnapshot, HostStatus},
+    types::Count,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -198,6 +201,10 @@ impl Services {
     }
 
     pub fn publish_fleet_sync(&self) -> ServerResult<()> {
+        if !self.fleet.has_subscribers() {
+            self.fleet.invalidate_replay();
+            return Ok(());
+        }
         let now = self.now();
         let snap = self.state.scheduler_snapshot(now)?;
         let worker_projects: BTreeMap<String, String> = snap
@@ -216,6 +223,51 @@ impl Services {
         let snap = self.state.scheduler_snapshot(now)?;
         Ok(fleet_snapshot(&self.settings, &snap, now, project_id)?)
     }
+
+    pub fn fleet_snapshot_and_seed(&self, project_id: Option<&str>) -> ServerResult<FleetSnapshot> {
+        let now = self.now();
+        let snap = self.state.scheduler_snapshot(now)?;
+        let worker_projects: BTreeMap<String, String> = snap
+            .workers
+            .iter()
+            .filter(|w| w.at_work())
+            .map(|w| (w.worker_id.clone(), w.project_id.clone()))
+            .collect();
+        let full = fleet_snapshot(&self.settings, &snap, now, None)?;
+        let (authoritative, projects) = self.fleet.seed_baseline(full, worker_projects);
+        Ok(match project_id {
+            None => authoritative,
+            Some(pid) => filter_fleet_snapshot(authoritative, &projects, pid),
+        })
+    }
+}
+
+fn filter_fleet_snapshot(
+    mut snapshot: FleetSnapshot,
+    worker_projects: &BTreeMap<String, String>,
+    project_id: &str,
+) -> FleetSnapshot {
+    snapshot.workers.retain(|w| {
+        worker_projects
+            .get(w.worker_id.as_ref())
+            .is_some_and(|pid| pid == project_id)
+    });
+    for host in &mut snapshot.hosts {
+        let active = snapshot
+            .workers
+            .iter()
+            .filter(|w| w.host_id.as_ref() == Some(&host.host_id))
+            .count();
+        if let Ok(n) = i64::try_from(active)
+            && let Ok(count) = Count::try_from(n)
+        {
+            host.active_workers = count;
+        }
+        if host.status == HostStatus::Draining && active == 0 {
+            host.status = HostStatus::Paused;
+        }
+    }
+    snapshot
 }
 
 fn open_state_store(

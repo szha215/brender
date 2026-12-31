@@ -717,3 +717,207 @@ async fn grayscale_alpha_opaque_strip_works_for_8bit_and_16bit_png_and_webp() ->
     assert!(img.has_alpha());
     Ok(())
 }
+
+fn build_riff_webp(chunks: &[(&[u8; 4], &[u8], Option<u8>)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(b"WEBP");
+    for (tag, payload, pad) in chunks {
+        body.extend_from_slice(*tag);
+        body.extend_from_slice(&(u32::try_from(payload.len()).unwrap_or(0)).to_le_bytes());
+        body.extend_from_slice(payload);
+        if let Some(byte) = pad {
+            body.push(*byte);
+        }
+    }
+    let mut out = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(u32::try_from(body.len()).unwrap_or(0)).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+fn vp8_payload(tag: u8, start: [u8; 3], w: u16, h: u16) -> [u8; 10] {
+    let [s0, s1, s2] = start;
+    let [w0, w1] = w.to_le_bytes();
+    let [h0, h1] = h.to_le_bytes();
+    [tag, 0, 0, s0, s1, s2, w0, w1, h0, h1]
+}
+
+fn vp8l_payload(packed: u32) -> [u8; 5] {
+    let [b0, b1, b2, b3] = packed.to_le_bytes();
+    [0x2f, b0, b1, b2, b3]
+}
+
+fn vp8x_payload(flags: u8, reserved: [u8; 3], w: u32, h: u32) -> [u8; 10] {
+    let [r0, r1, r2] = reserved;
+    let [w0, w1, w2, _] = (w - 1).to_le_bytes();
+    let [h0, h1, h2, _] = (h - 1).to_le_bytes();
+    [flags, r0, r1, r2, w0, w1, w2, h0, h1, h2]
+}
+
+#[test]
+fn webp_header_parser_validates_vp8_vp8l_vp8x_and_rejects_corrupt_headers() {
+    use brender_worker::picture::webp_dimensions;
+    let valid_vp8 = vp8_payload(0x00, [0x9d, 0x01, 0x2a], 1920, 1080);
+    assert_eq!(
+        webp_dimensions(&build_riff_webp(&[(b"VP8 ", &valid_vp8, None)])),
+        Some([1920, 1080])
+    );
+    for bad in [
+        vp8_payload(0x01, [0x9d, 0x01, 0x2a], 1920, 1080),
+        vp8_payload(0x00, [0x00, 0x01, 0x2a], 1920, 1080),
+        vp8_payload(0x00, [0x9d, 0x01, 0x2a], 0, 1080),
+    ] {
+        assert_eq!(
+            webp_dimensions(&build_riff_webp(&[(b"VP8 ", &bad, None)])),
+            None
+        );
+    }
+    assert_eq!(
+        webp_dimensions(&build_riff_webp(&[
+            (b"VP8 ", &valid_vp8, None),
+            (b"JUNK", &[0, 0], None)
+        ])),
+        None
+    );
+
+    let packed: u32 = (640 - 1) | ((480 - 1) << 14);
+    let vp8l_bytes = vp8l_payload(packed);
+    assert_eq!(
+        webp_dimensions(&build_riff_webp(&[(b"VP8L", &vp8l_bytes, Some(0))])),
+        Some([640, 480])
+    );
+    assert_eq!(
+        webp_dimensions(&build_riff_webp(&[(b"VP8L", &vp8l_bytes, None)])),
+        None
+    );
+    assert_eq!(
+        webp_dimensions(&build_riff_webp(&[(b"VP8L", &vp8l_bytes, Some(1))])),
+        None
+    );
+    assert_eq!(
+        webp_dimensions(&build_riff_webp(&[(
+            b"VP8L",
+            &vp8l_payload(packed | (1 << 29)),
+            Some(0)
+        )])),
+        None
+    );
+    assert_webp_vp8x_validation(&valid_vp8, vp8l_bytes);
+}
+
+fn assert_webp_vp8x_validation(valid_vp8: &[u8; 10], valid_vp8l: [u8; 5]) {
+    use brender_worker::picture::webp_dimensions;
+    let ok_vp8x = vp8x_payload(0x10, [0, 0, 0], 1920, 1080);
+    assert_eq!(
+        webp_dimensions(&build_riff_webp(&[
+            (b"VP8X", &ok_vp8x, None),
+            (b"VP8 ", valid_vp8, None)
+        ])),
+        Some([1920, 1080])
+    );
+    let ok_vp8x_lossless = vp8x_payload(0x10, [0, 0, 0], 640, 480);
+    assert_eq!(
+        webp_dimensions(&build_riff_webp(&[
+            (b"VP8X", &ok_vp8x_lossless, None),
+            (b"VP8L", &valid_vp8l, Some(0))
+        ])),
+        Some([640, 480])
+    );
+    assert_eq!(
+        webp_dimensions(&build_riff_webp(&[(b"VP8X", &ok_vp8x, None)])),
+        None
+    );
+    assert_eq!(
+        webp_dimensions(&build_riff_webp(&[
+            (b"VP8X", &vp8x_payload(0x10, [0, 0, 0], 641, 480), None),
+            (b"VP8L", &valid_vp8l, Some(0))
+        ])),
+        None
+    );
+    for bad in [
+        vp8x_payload(0x10, [0, 0, 0], 3840, 2160),
+        vp8x_payload(0x02, [0, 0, 0], 1920, 1080),
+        vp8x_payload(0x01, [0, 0, 0], 1920, 1080),
+        vp8x_payload(0x80, [0, 0, 0], 1920, 1080),
+        vp8x_payload(0x10, [1, 0, 0], 1920, 1080),
+        vp8x_payload(0x10, [0, 0, 0], 65_536, 65_536),
+    ] {
+        assert_eq!(
+            webp_dimensions(&build_riff_webp(&[
+                (b"VP8X", &bad, None),
+                (b"VP8 ", valid_vp8, None)
+            ])),
+            None
+        );
+    }
+}
+
+#[test]
+fn brender_worker_binary_exits_3_on_missing_config_and_validates_runner_dir() -> Test {
+    use std::io::{Read, Write};
+    let bin = env!("CARGO_BIN_EXE_brender-worker");
+    let missing = std::process::Command::new(bin).env_clear().output()?;
+    assert_eq!(missing.status.code(), Some(3));
+
+    let tmp = tempfile::tempdir()?;
+    let empty_dir = tmp.path().join("empty");
+    std::fs::create_dir(&empty_dir)?;
+    let bad_dir = run_worker_bin(bin, "http://127.0.0.1:1", &empty_dir, None)?;
+    assert_eq!(bad_dir.status.code(), Some(3));
+
+    let pkg_dir = tmp.path().join("pkg");
+    let inner_dir = pkg_dir.join("brender_runner");
+    std::fs::create_dir_all(&inner_dir)?;
+    std::fs::write(inner_dir.join("__main__.py"), b"")?;
+
+    let bad_url = run_worker_bin(bin, "http://example.test", &pkg_dir, None)?;
+    assert_eq!(bad_url.status.code(), Some(3));
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let server = std::thread::spawn(move || {
+        for _ in 0..3 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
+            }
+        }
+    });
+    let url = format!("http://{addr}");
+    for (dir, cwd) in [
+        (pkg_dir.as_path(), None),
+        (Path::new("pkg"), Some(tmp.path())),
+        (Path::new("pkg/brender_runner"), Some(tmp.path())),
+    ] {
+        let out = run_worker_bin(bin, &url, dir, cwd)?;
+        assert_eq!(out.status.code(), Some(1));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("brt_"));
+    }
+    let _ = server.join();
+    Ok(())
+}
+
+fn run_worker_bin(
+    bin: &str,
+    api_url: &str,
+    runner_dir: &Path,
+    cwd: Option<&Path>,
+) -> std::io::Result<std::process::Output> {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.env_clear()
+        .env("BRENDER_API_URL", api_url)
+        .env("BRENDER_WORKER_ID", "wrk-aaaaaaaaaaaaaaaaaaaa")
+        .env(
+            "BRENDER_START_TOKEN",
+            format!("brt_wrk-aaaaaaaaaaaaaaaaaaaa_{}", "a".repeat(64)),
+        )
+        .env("BRENDER_RUNNER_DIR", runner_dir);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    cmd.output()
+}

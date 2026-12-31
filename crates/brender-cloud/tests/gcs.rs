@@ -707,3 +707,228 @@ async fn gcs_rejects_same_length_md5_mismatch_on_2xx_and_412_for_chunks_and_asse
     ));
     Ok(())
 }
+
+type ChunkStore = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
+
+async fn handle_barrier_chunk_get(
+    name: String,
+    store: ChunkStore,
+    gate: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>>,
+    fail_key: Arc<Mutex<Option<String>>>,
+) -> (StatusCode, Bytes) {
+    if fail_key.lock().await.as_deref() == Some(name.as_str()) {
+        return (
+            StatusCode::NOT_FOUND,
+            Bytes::from(format!("No such object: demo-bucket/{name}")),
+        );
+    }
+    let barrier = gate.lock().await.clone();
+    if let Some(barrier) = barrier
+        && tokio::time::timeout(Duration::from_secs(3), barrier.wait())
+            .await
+            .is_err()
+    {
+        return (StatusCode::GATEWAY_TIMEOUT, Bytes::from_static(b"seq"));
+    }
+    match store.lock().await.get(&name).cloned() {
+        Some(data) => (StatusCode::OK, Bytes::from(data)),
+        None => (
+            StatusCode::NOT_FOUND,
+            Bytes::from(format!("No such object: demo-bucket/{name}")),
+        ),
+    }
+}
+
+async fn start_concurrent_chunk_gcs(
+    store: ChunkStore,
+    gate: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>>,
+    fail_key: Arc<Mutex<Option<String>>>,
+) -> Result<GcsBlobs, Box<dyn std::error::Error>> {
+    let store_get = Arc::clone(&store);
+    let app = Router::new()
+        .route(
+            "/computeMetadata/v1/instance/service-accounts/default/token",
+            get(|| async { Json(json!({"access_token": "tok", "expires_in": 3600})) }),
+        )
+        .route(
+            "/storage/v1/b/demo-bucket/o/{*name}",
+            get(move |Path(name): Path<String>| {
+                handle_barrier_chunk_get(
+                    name,
+                    Arc::clone(&store_get),
+                    Arc::clone(&gate),
+                    Arc::clone(&fail_key),
+                )
+            }),
+        )
+        .route(
+            "/upload/storage/v1/b/demo-bucket/o",
+            post(
+                move |Query(q): Query<BTreeMap<String, String>>, body: Bytes| {
+                    let store = Arc::clone(&store);
+                    async move {
+                        let name = q.get("name").cloned().unwrap_or_default();
+                        let md5_b64 = STANDARD.encode(Md5Hasher::digest(&body));
+                        let size = body.len().to_string();
+                        store.lock().await.insert(name.clone(), body.to_vec());
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "name": name, "size": size, "md5Hash": md5_b64, "generation": "1"
+                            })),
+                        )
+                    }
+                },
+            ),
+        );
+    let base = serve(app).await?;
+    let auth = GoogleAuth::metadata_with_endpoints(&base, &base)?;
+    Ok(GcsBlobs::from_bucket(
+        "demo-bucket",
+        auth,
+        &GcsEndpoints {
+            api_base: format!("{base}/storage/v1"),
+            upload_base: format!("{base}/upload/storage/v1"),
+            sign_origin: base,
+        },
+    )?)
+}
+
+#[tokio::test]
+async fn gcs_assemble_chunks_fetches_concurrently_preserves_order_and_fails_closed() -> TestResult {
+    let proj = ProjectId::try_from("proj-par")?;
+    let mut chunks = Vec::new();
+    let mut shas = Vec::new();
+    let mut full = Vec::new();
+    for idx in 0..8u8 {
+        let data = vec![b'A' + idx; 256];
+        let sha = Sha256::try_from(hex_lower(&Sha256Hasher::digest(&data)).as_str())?;
+        full.extend_from_slice(&data);
+        chunks.push((format!("chunks/{proj}/{sha}"), data));
+        shas.push(sha);
+    }
+    let expected_sha = Sha256::try_from(hex_lower(&Sha256Hasher::digest(&full)).as_str())?;
+    let expected_len = u64::try_from(full.len())?;
+    let store: ChunkStore = Arc::new(Mutex::new(chunks.into_iter().collect()));
+    let gate = Arc::new(Mutex::new(Some(Arc::new(tokio::sync::Barrier::new(8)))));
+    let fail_key = Arc::new(Mutex::new(None));
+    let blobs =
+        start_concurrent_chunk_gcs(Arc::clone(&store), Arc::clone(&gate), Arc::clone(&fail_key))
+            .await?;
+    let target = BlobKey::try_from(format!("scenes/{proj}/{expected_sha}/assembled.blend"))?;
+    let stored = blobs
+        .assemble_chunks(&proj, &shas, &expected_sha, expected_len, &target)
+        .await?;
+    assert_eq!(stored.size, expected_len);
+    assert_eq!(
+        store.lock().await.get(target.as_ref()).map(Vec::as_slice),
+        Some(full.as_slice())
+    );
+    *gate.lock().await = None;
+    let missing_sha = shas.get(3).ok_or("missing chunk 3")?.clone();
+    *fail_key.lock().await = Some(format!("chunks/{proj}/{missing_sha}"));
+    let target2 = BlobKey::try_from(format!("scenes/{proj}/{expected_sha}/failed.blend"))?;
+    let err = blobs
+        .assemble_chunks(&proj, &shas, &expected_sha, expected_len, &target2)
+        .await;
+    assert!(matches!(err, Err(CloudError::ChunkMissing(id)) if id == missing_sha.as_ref()));
+    assert!(!store.lock().await.contains_key(target2.as_ref()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn gcs_list_objects_enforces_request_timeout_on_stalled_response() -> TestResult {
+    let app = Router::new()
+        .route(
+            "/computeMetadata/v1/instance/service-accounts/default/token",
+            get(|| async { Json(json!({"access_token": "tok", "expires_in": 3600})) }),
+        )
+        .route(
+            "/storage/v1/b/demo-bucket/o",
+            get(|| async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Json(json!({"items": []}))
+            }),
+        );
+    let base = serve(app).await?;
+    let auth = GoogleAuth::metadata_with_endpoints(&base, &base)?;
+    let blobs = GcsBlobs::from_bucket(
+        "demo-bucket",
+        auth,
+        &GcsEndpoints {
+            api_base: format!("{base}/storage/v1"),
+            upload_base: format!("{base}/upload/storage/v1"),
+            sign_origin: base,
+        },
+    )?
+    .with_request_timeout(Duration::from_millis(120));
+    let started = std::time::Instant::now();
+    let res = blobs.list_keys("chunks/").await;
+    assert!(matches!(
+        res,
+        Err(CloudError::BlobsUnavailable(msg)) if msg.contains("Timeout")
+    ));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    Ok(())
+}
+
+#[tokio::test]
+async fn gcs_assemble_chunks_fails_fast_on_chunk_1_error_while_chunk_0_stalls() -> TestResult {
+    let proj = ProjectId::try_from("proj-fast")?;
+    let d0 = vec![b'0'; 64];
+    let d1 = vec![b'1'; 64];
+    let s0 = Sha256::try_from(hex_lower(&Sha256Hasher::digest(&d0)).as_str())?;
+    let s1 = Sha256::try_from(hex_lower(&Sha256Hasher::digest(&d1)).as_str())?;
+    let mut full = d0;
+    full.extend_from_slice(&d1);
+    let expected_sha = Sha256::try_from(hex_lower(&Sha256Hasher::digest(&full)).as_str())?;
+    let stall_key = format!("chunks/{proj}/{s0}");
+    let fail_key = format!("chunks/{proj}/{s1}");
+    let app = Router::new()
+        .route(
+            "/computeMetadata/v1/instance/service-accounts/default/token",
+            get(|| async { Json(json!({"access_token": "tok", "expires_in": 3600})) }),
+        )
+        .route(
+            "/storage/v1/b/demo-bucket/o/{*name}",
+            get(move |Path(name): Path<String>| {
+                let stall_key = stall_key.clone();
+                let fail_key = fail_key.clone();
+                async move {
+                    if name == stall_key {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        return (StatusCode::OK, Bytes::new());
+                    }
+                    if name == fail_key {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Bytes::from_static(b"500"),
+                        );
+                    }
+                    (StatusCode::NOT_FOUND, Bytes::new())
+                }
+            }),
+        );
+    let base = serve(app).await?;
+    let auth = GoogleAuth::metadata_with_endpoints(&base, &base)?;
+    let blobs = GcsBlobs::from_bucket(
+        "demo-bucket",
+        auth,
+        &GcsEndpoints {
+            api_base: format!("{base}/storage/v1"),
+            upload_base: format!("{base}/upload/storage/v1"),
+            sign_origin: base,
+        },
+    )?;
+    let target = BlobKey::try_from(format!("scenes/{proj}/{expected_sha}/fast.blend"))?;
+    let started = std::time::Instant::now();
+    let res = blobs
+        .assemble_chunks(&proj, &[s0, s1], &expected_sha, 128, &target)
+        .await;
+    assert!(matches!(
+        res,
+        Err(CloudError::BlobsUnavailable(msg)) if msg.contains("HTTP 500")
+    ));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    Ok(())
+}

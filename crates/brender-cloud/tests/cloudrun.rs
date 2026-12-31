@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -9,7 +10,7 @@ use axum::{Json, Router};
 use brender_cloud::cloudrun::{CloudRunCompute, DEPLOYMENT_LABEL, EXECUTIONS_FIELDS};
 use brender_cloud::google_auth::GoogleAuth;
 use brender_cloud::ports::{
-    Compute, ComputeLookup, LaunchOutcome, LaunchRequest, ListError, MachineState,
+    Compute, ComputeLookup, LaunchOutcome, LaunchRequest, ListError, Machine, MachineState,
 };
 use brender_core::settings::Settings;
 use brender_protocol::types::{ImageDigest, Secret, WorkerId};
@@ -482,5 +483,69 @@ async fn cloudrun_rejects_explicit_null_fields_and_returns_could_not_look_on_fir
         compute.list_active().await,
         Err(ListError::CouldNotLook(msg)) if msg.contains("HTTP 500")
     ));
+    Ok(())
+}
+
+fn slot_execution_json(slot: u8) -> Value {
+    let wid = format!("wrk-{slot}aaaaaaaaaaaaaaaaaaa");
+    let exec_name = format!("{}/executions/ex-slot-{slot}", job_path(slot));
+    json!({
+        "executions": [{
+            "name": exec_name,
+            "labels": { DEPLOYMENT_LABEL: "demo" },
+            "createTime": "2026-06-01T00:00:00Z",
+            "conditions": [{
+                "type": "Started",
+                "state": "CONDITION_SUCCEEDED",
+                "lastTransitionTime": "2026-06-01T00:00:05Z"
+            }],
+            "template": {
+                "containers": [{ "env": [{"name": "BRENDER_WORKER_ID", "value": wid}] }]
+            }
+        }]
+    })
+}
+
+#[tokio::test]
+async fn cloudrun_list_active_fans_out_slots_concurrently_and_preserves_partial_machines()
+-> TestResult {
+    let barrier = Arc::new(tokio::sync::Barrier::new(4));
+    let mut router = Router::new();
+    for slot in 1..=4u8 {
+        let gate = Arc::clone(&barrier);
+        let path = format!("/v2/{}/executions", job_path(slot));
+        router = router.route(
+            &path,
+            get(move || {
+                let gate = Arc::clone(&gate);
+                async move {
+                    if tokio::time::timeout(Duration::from_secs(3), gate.wait())
+                        .await
+                        .is_err()
+                    {
+                        return (StatusCode::GATEWAY_TIMEOUT, Json(json!({})));
+                    }
+                    if slot == 3 {
+                        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({})));
+                    }
+                    (StatusCode::OK, Json(slot_execution_json(slot)))
+                }
+            }),
+        );
+    }
+    let base = serve(metadata_routes(router)).await?;
+    let auth = GoogleAuth::metadata_with_endpoints(&base, &base)?;
+    let compute = CloudRunCompute::with_api_base(&test_settings()?, auth, &format!("{base}/v2/"))?;
+    match compute.list_active().await {
+        Err(ListError::Partial { machines, message }) => {
+            assert!(message.contains("HTTP 500"));
+            let ids: Vec<&str> = machines.iter().map(Machine::execution_id).collect();
+            assert_eq!(ids.len(), 3);
+            assert!(ids.iter().any(|id| id.ends_with("/ex-slot-1")));
+            assert!(ids.iter().any(|id| id.ends_with("/ex-slot-2")));
+            assert!(ids.iter().any(|id| id.ends_with("/ex-slot-4")));
+        }
+        other => return Err(format!("expected Partial with 3 machines, got {other:?}").into()),
+    }
     Ok(())
 }

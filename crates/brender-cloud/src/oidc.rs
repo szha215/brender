@@ -10,7 +10,7 @@ use reqwest::Client;
 use serde::Deserialize;
 use tokio::sync::RwLock;
 
-use crate::http::{build_client, read_bounded, validate_endpoint};
+use crate::http::{read_bounded, shared_cloud_client, validate_endpoint};
 use crate::ports::{BoxFuture, CloudError, IdentityError, IdentityVerifier};
 
 pub const DEFAULT_CERTS_URL: &str = "https://www.googleapis.com/oauth2/v3/certs";
@@ -85,7 +85,7 @@ impl GoogleOidcVerifier {
 
     pub fn with_certs_url(certs_url: &str) -> Result<Self, CloudError> {
         validate_endpoint(certs_url, false)?;
-        let http = build_client(FETCH_TIMEOUT, FETCH_TIMEOUT)?;
+        let http = shared_cloud_client()?;
         Ok(Self {
             inner: Arc::new(VerifierInner {
                 certs_url: certs_url.to_owned(),
@@ -155,6 +155,7 @@ impl GoogleOidcVerifier {
             .inner
             .http
             .get(&self.inner.certs_url)
+            .timeout(FETCH_TIMEOUT)
             .send()
             .await
             .map_err(|_| IdentityError::Unavailable("JWKS request failed".into()))?;

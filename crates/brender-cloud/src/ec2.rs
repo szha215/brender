@@ -16,7 +16,9 @@ use url::Url;
 
 use crate::google_auth::DEFAULT_METADATA_BASE;
 use crate::hex::{encode_lower, sha256_hex, uri_encode};
-use crate::http::{build_client, read_bounded, read_text_bounded, validate_endpoint};
+use crate::http::{
+    read_bounded, read_text_bounded, shared_cloud_client, shared_metadata_client, validate_endpoint,
+};
 use crate::ports::{
     BoxFuture, CloudError, Compute, ComputeLookup, LaunchOutcome, LaunchRequest, ListError,
     Listing, Machine, MachineFields, MachineState, what_matters_first,
@@ -30,9 +32,6 @@ const POOL_TAG: &str = "brender-pool";
 const WORKER_TAG: &str = "brender-worker";
 const FORGETS_AFTER: Duration = Duration::from_mins(15);
 const RENEW_BEFORE_SECONDS: i64 = 600;
-const METADATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-const METADATA_TIMEOUT: Duration = Duration::from_secs(5);
-const AWS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const AWS_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_AUTH_XML_BYTES: usize = 256 * 1024;
 const MAX_EC2_XML_BYTES: usize = 16 * 1024 * 1024;
@@ -286,8 +285,8 @@ impl Ec2Compute {
             metadata_base: endpoints.metadata_base.trim_end_matches('/').to_owned(),
             sts_endpoint: endpoints.sts_endpoint.trim_end_matches('/').to_owned(),
             ec2_endpoint: endpoints.ec2_endpoint.trim_end_matches('/').to_owned(),
-            metadata_http: build_client(METADATA_CONNECT_TIMEOUT, METADATA_TIMEOUT)?,
-            aws_http: build_client(AWS_CONNECT_TIMEOUT, AWS_TIMEOUT)?,
+            metadata_http: shared_metadata_client()?,
+            aws_http: shared_cloud_client()?,
             creds: RwLock::new(None),
         })
     }
@@ -735,6 +734,7 @@ impl Ec2Compute {
         let mut req = self
             .aws_http
             .post(url)
+            .timeout(AWS_TIMEOUT)
             .header(
                 "Content-Type",
                 "application/x-www-form-urlencoded; charset=utf-8",
@@ -832,6 +832,7 @@ impl Ec2Compute {
         let resp = self
             .aws_http
             .post(format!("{}/", self.sts_endpoint))
+            .timeout(AWS_TIMEOUT)
             .header(
                 "Content-Type",
                 "application/x-www-form-urlencoded; charset=utf-8",

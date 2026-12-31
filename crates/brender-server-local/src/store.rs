@@ -8,7 +8,9 @@ use std::{
 use brender_cloud::{
     cloudrun::CloudRunCompute,
     ec2::Ec2Compute,
-    firestore::{DueCleanup as FsDueCleanup, FirestoreError, FirestoreState, Page as FsPage},
+    firestore::{
+        DueCleanup as FsDueCleanup, FirestoreError, FirestoreState, Page as FsPage, PoolsView,
+    },
     gcs::GcsBlobs,
     google_auth::GoogleAuth,
     ports::{CloudBlobs, CloudError, Compute},
@@ -246,6 +248,19 @@ impl StateStore {
             Self::Firestore(fs) => run_async(fs.list_due_cleanups(now, limit))
                 .map(|items| items.into_iter().map(map_fs_due).collect())
                 .map_err(map_fs_err),
+        }
+    }
+
+    pub fn read_pools_view(
+        &self,
+        now: UtcTime,
+        project_id: Option<&str>,
+    ) -> ServerResult<PoolsView> {
+        match self {
+            Self::Sqlite(s) => s.read_pools_view(now, project_id),
+            Self::Firestore(fs) => {
+                run_async(fs.read_pools_view(now, project_id)).map_err(map_fs_err)
+            }
         }
     }
 

@@ -65,13 +65,21 @@ type GcsObjectMap = Arc<Mutex<BTreeMap<String, (Vec<u8>, String)>>>;
 pub(super) enum CommitFault {
     ConfirmSceneAndFailOnce { doc_suffix: String },
     AlwaysFailSceneCommit { doc_suffix: String },
+    FailEndTickAlways,
 }
 
 #[derive(Clone, Default)]
 pub(super) struct CloudMockState {
     pub(super) fs_docs: Arc<Mutex<BTreeMap<String, FsDocument>>>,
     next_tx: Arc<AtomicUsize>,
+    pub(super) fs_begin_calls: Arc<AtomicUsize>,
+    pub(super) fs_batch_get_calls: Arc<AtomicUsize>,
+    pub(super) fs_query_calls: Arc<AtomicUsize>,
+    pub(super) fs_commit_calls: Arc<AtomicUsize>,
+    pub(super) fs_batch_get_fail_doc: Arc<Mutex<Option<String>>>,
     pub(super) gcs_objects: GcsObjectMap,
+    pub(super) gcs_stat_barrier: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>>,
+    pub(super) gcs_stat_fail_key: Arc<Mutex<Option<String>>>,
     next_gen: Arc<AtomicUsize>,
     pub(super) jwks_doc: Arc<Mutex<Value>>,
     jwks_fail: Arc<AtomicBool>,
@@ -86,6 +94,9 @@ pub(super) struct MockCompute {
     pub(super) shutting_down: Arc<Mutex<Vec<Machine>>>,
     pub(super) find_map: Arc<Mutex<BTreeMap<String, ComputeLookup>>>,
     pub(super) canceled: Arc<Mutex<Vec<String>>>,
+    pub(super) list_barrier: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>>,
+    pub(super) find_barrier: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>>,
+    pub(super) list_error: Arc<Mutex<Option<ListError>>>,
 }
 
 impl Compute for MockCompute {
@@ -104,6 +115,19 @@ impl Compute for MockCompute {
 
     fn list_active(&self) -> BoxFuture<'_, Result<Listing, ListError>> {
         Box::pin(async move {
+            let gate = self.list_barrier.lock().await.clone();
+            if let Some(gate) = gate
+                && tokio::time::timeout(Duration::from_secs(3), gate.wait())
+                    .await
+                    .is_err()
+            {
+                return Err(ListError::CouldNotLook(
+                    "list_active barrier timeout".into(),
+                ));
+            }
+            if let Some(err) = self.list_error.lock().await.clone() {
+                return Err(err);
+            }
             Ok(Listing {
                 machines: self.active.lock().await.clone(),
                 looked_at: UtcTime::now(),
@@ -114,6 +138,17 @@ impl Compute for MockCompute {
 
     fn find<'a>(&'a self, worker_id: &'a WorkerId) -> BoxFuture<'a, ComputeLookup> {
         Box::pin(async move {
+            let gate = self.find_barrier.lock().await.clone();
+            if let Some(gate) = gate
+                && tokio::time::timeout(Duration::from_secs(3), gate.wait())
+                    .await
+                    .is_err()
+            {
+                return ComputeLookup::CouldNotLook {
+                    reason: "find barrier timeout".into(),
+                    saw_a_machine: false,
+                };
+            }
             if let Some(found) = self.find_map.lock().await.get(worker_id.as_ref()).cloned() {
                 return found;
             }
@@ -174,11 +209,16 @@ pub(super) fn mock_cloud_router(state: CloudMockState) -> Router {
 }
 
 async fn fs_begin(State(st): State<CloudMockState>) -> Json<Value> {
+    st.fs_begin_calls.fetch_add(1, AtomicOrdering::SeqCst);
     let n = st.next_tx.fetch_add(1, AtomicOrdering::SeqCst) + 1;
     Json(json!({"transaction": format!("tx-{n}")}))
 }
 
-async fn fs_batch_get(State(st): State<CloudMockState>, Json(body): Json<Value>) -> Json<Value> {
+async fn fs_batch_get(
+    State(st): State<CloudMockState>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    st.fs_batch_get_calls.fetch_add(1, AtomicOrdering::SeqCst);
     let names: Vec<String> = body
         .get("documents")
         .and_then(Value::as_array)
@@ -188,6 +228,14 @@ async fn fs_batch_get(State(st): State<CloudMockState>, Json(body): Json<Value>)
                 .map(ToOwned::to_owned)
                 .collect()
         });
+    if let Some(ref fail_suffix) = *st.fs_batch_get_fail_doc.lock().await
+        && names.iter().any(|n| n.ends_with(fail_suffix.as_str()))
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": {"status": "UNAVAILABLE"}})),
+        );
+    }
     let docs = st.fs_docs.lock().await;
     let entries = names
         .into_iter()
@@ -196,7 +244,7 @@ async fn fs_batch_get(State(st): State<CloudMockState>, Json(body): Json<Value>)
             None => json!({"missing": name}),
         })
         .collect();
-    Json(Value::Array(entries))
+    (StatusCode::OK, Json(Value::Array(entries)))
 }
 
 fn apply_commit_fault(doc: FsDocument, fault: &mut Option<CommitFault>) -> (FsDocument, bool) {
@@ -215,7 +263,7 @@ fn apply_commit_fault(doc: FsDocument, fault: &mut Option<CommitFault>) -> (FsDo
                     generation: "1".into(),
                 });
                 if let Ok(row) = row_of(&scene.into())
-                    && let Ok(fields) = encode_row(&row)
+                    && let Ok(fields) = encode_row(row)
                 {
                     *fault = None;
                     return (
@@ -234,6 +282,13 @@ fn apply_commit_fault(doc: FsDocument, fault: &mut Option<CommitFault>) -> (FsDo
         {
             (doc, true)
         }
+        Some(CommitFault::FailEndTickAlways)
+            if doc.name.ends_with("TickTurn:only")
+                && decode_body::<brender_core::models::TickTurn>(&doc)
+                    .is_ok_and(|turn| turn.tick_id.is_none()) =>
+        {
+            (doc, true)
+        }
         _ => (doc, false),
     }
 }
@@ -242,9 +297,11 @@ async fn fs_commit(
     State(st): State<CloudMockState>,
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
+    st.fs_commit_calls.fetch_add(1, AtomicOrdering::SeqCst);
     let mut docs = st.fs_docs.lock().await;
     let mut fault = st.commit_fault.lock().await;
     let mut should_fail = false;
+    let mut staged = Vec::new();
     if let Some(writes) = body.get("writes").and_then(Value::as_array) {
         for write in writes {
             if let Some(update) = write.get("update")
@@ -252,8 +309,14 @@ async fn fs_commit(
             {
                 let (next_doc, tripped) = apply_commit_fault(doc, &mut fault);
                 should_fail |= tripped;
-                docs.insert(next_doc.name.clone(), next_doc);
+                staged.push(next_doc);
             }
+        }
+    }
+    let skip_persist = should_fail && matches!(*fault, Some(CommitFault::FailEndTickAlways));
+    if !skip_persist {
+        for next_doc in staged {
+            docs.insert(next_doc.name.clone(), next_doc);
         }
     }
     if should_fail {
@@ -266,6 +329,7 @@ async fn fs_commit(
 }
 
 async fn fs_run_query(State(st): State<CloudMockState>, Json(body): Json<Value>) -> Json<Value> {
+    st.fs_query_calls.fetch_add(1, AtomicOrdering::SeqCst);
     let Some(sq) = body.get("structuredQuery") else {
         return Json(json!([]));
     };
@@ -417,6 +481,22 @@ async fn gcs_get_object(
     AxumPath(name): AxumPath<String>,
     Query(q): Query<BTreeMap<String, String>>,
 ) -> (StatusCode, Bytes) {
+    if q.get("alt").map(String::as_str) != Some("media") {
+        if st.gcs_stat_fail_key.lock().await.as_deref() == Some(name.as_str()) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Bytes::from_static(b"err"),
+            );
+        }
+        let gate = st.gcs_stat_barrier.lock().await.clone();
+        if let Some(gate) = gate
+            && tokio::time::timeout(Duration::from_secs(3), gate.wait())
+                .await
+                .is_err()
+        {
+            return (StatusCode::GATEWAY_TIMEOUT, Bytes::from_static(b"seq"));
+        }
+    }
     let objs = st.gcs_objects.lock().await;
     let Some((data, gen_val)) = objs.get(&name) else {
         let msg = format!("No such object: demo-bucket/{name}");

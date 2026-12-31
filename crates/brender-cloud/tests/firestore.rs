@@ -799,7 +799,7 @@ async fn firestore_operations_pagination_snapshot_bill_and_index_parity() -> Tes
 
     let snap = state.scheduler_snapshot(at(1090)).await?;
     assert_eq!(snap.jobs.len(), 3);
-    assert_eq!(snap.specs.len(), 3);
+    assert_eq!(snap.specs.len(), 0);
     assert_eq!(snap.sessions.len(), 0);
     assert_eq!(snap.workers.len(), 0);
 
@@ -1217,4 +1217,130 @@ async fn seed_ec2_job(
     let _ = state.add_chunks(job_id, &chunks).await?;
     let _ = state.queue_job(job_id).await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn firestore_snapshot_consolidates_rtts_and_pools_view_uses_single_batch_get() -> TestResult {
+    let mock = MockFirestore::default();
+    let state = setup_store(mock.clone()).await?;
+    state.ensure_deployment(at(1000)).await?;
+    let _ = state
+        .create_project(Project {
+            project_id: "proj-view".into(),
+            name: "View".into(),
+            created_at: at(1001),
+            pool_order: vec!["l4".into()],
+        })
+        .await?;
+
+    let commits_before = mock.commit_calls.load(AtomicOrdering::SeqCst);
+    let queries_before = mock.query_calls.load(AtomicOrdering::SeqCst);
+    let snap = state.scheduler_snapshot(at(1010)).await?;
+    assert_eq!(snap.pools.len(), 1);
+    assert_eq!(
+        mock.commit_calls.load(AtomicOrdering::SeqCst),
+        commits_before
+    );
+    assert_eq!(
+        mock.query_calls.load(AtomicOrdering::SeqCst),
+        queries_before + 1
+    );
+
+    let queries_before_view = mock.query_calls.load(AtomicOrdering::SeqCst);
+    let view = state.read_pools_view(at(1010), Some("proj-view")).await?;
+    assert_eq!(view.pools.len(), 1);
+    assert_eq!(
+        view.project.as_ref().map(|p| p.pool_order.as_slice()),
+        Some(["l4".to_owned()].as_slice())
+    );
+    assert_eq!(
+        mock.query_calls.load(AtomicOrdering::SeqCst),
+        queries_before_view
+    );
+    assert_eq!(
+        mock.commit_calls.load(AtomicOrdering::SeqCst),
+        commits_before
+    );
+    Ok(())
+}
+
+#[test]
+fn firestore_direct_codec_rejects_malformed_wrappers() {
+    for bad in [
+        json!({"nullValue": "not-null"}),
+        json!({"integerValue": "not-a-number"}),
+        json!({"doubleValue": "NaN"}),
+        json!({"arrayValue": {"values": [], "extra": 1}}),
+        json!({"mapValue": {"fields": {}, "extra": 1}}),
+        json!({"stringValue": "a", "booleanValue": true}),
+        json!({"geoPointValue": {"latitude": 0.0}}),
+    ] {
+        let doc = FsDocument {
+            name: "bad".into(),
+            fields: BTreeMap::from([("body".into(), bad)]),
+        };
+        assert!(matches!(
+            brender_cloud::firestore::codec::decode_body::<serde_json::Value>(&doc),
+            Err(FirestoreError::Unavailable(_))
+        ));
+    }
+}
+
+#[test]
+fn firestore_codec_rejects_trailing_positional_elements_and_redacts_errors() {
+    #[derive(serde::Deserialize, Debug)]
+    struct Sample {
+        count: i64,
+    }
+    let ok_doc = FsDocument {
+        name: "ok".into(),
+        fields: BTreeMap::from([(
+            "body".into(),
+            json!({"mapValue": {"fields": {"count": {"integerValue": "7"}}}}),
+        )]),
+    };
+    let ok_res = brender_cloud::firestore::codec::decode_body::<Sample>(&ok_doc);
+    assert!(matches!(ok_res, Ok(Sample { count: 7 })));
+
+    let trailing = FsDocument {
+        name: "trailing".into(),
+        fields: BTreeMap::from([(
+            "body".into(),
+            json!({
+                "arrayValue": {
+                    "values": [
+                        {"integerValue": "7"},
+                        {"stringValue": "ok"},
+                        {"stringValue": "secret_trailing_value"}
+                    ]
+                }
+            }),
+        )]),
+    };
+    let tuple_res = brender_cloud::firestore::codec::decode_body::<(i64, String)>(&trailing);
+    assert!(matches!(
+        tuple_res,
+        Err(FirestoreError::Unavailable(ref msg))
+            if msg == "corrupt record body" && !msg.contains("secret_trailing_value")
+    ));
+
+    let bad_field = FsDocument {
+        name: "bad_field".into(),
+        fields: BTreeMap::from([(
+            "body".into(),
+            json!({
+                "mapValue": {
+                    "fields": {
+                        "count": {"stringValue": "brw_secret_token_should_not_leak"}
+                    }
+                }
+            }),
+        )]),
+    };
+    let struct_res = brender_cloud::firestore::codec::decode_body::<Sample>(&bad_field);
+    assert!(matches!(
+        struct_res,
+        Err(FirestoreError::Unavailable(ref msg))
+            if msg == "corrupt record body" && !msg.contains("brw_secret_token_should_not_leak")
+    ));
 }

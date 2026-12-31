@@ -1,10 +1,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, atomic::Ordering},
+    sync::atomic::Ordering,
     time::Duration,
 };
 
-use brender_cloud::ports::Compute;
 use brender_core::{
     limits::allowance_seconds,
     models::{
@@ -26,7 +25,7 @@ use serde::Serialize;
 
 use crate::{
     driver_cloud::{
-        MachineLook, defer_cloud_cancel, dispatch_cloud_launch, inspect_cloud_pools,
+        LateCancel, MachineLook, defer_cloud_cancel, dispatch_cloud_launch, inspect_cloud_pools,
         run_late_cancels,
     },
     error::{ServerError, ServerResult, fill_random},
@@ -38,23 +37,64 @@ use crate::{
 const ROUNDS_IN_REQUEST: u64 = 2;
 const CHUNK_PRUNE_INTERVAL_SECONDS: i64 = 300;
 
+struct PassOutcome {
+    replan: bool,
+    mutated: bool,
+    has_finalising: bool,
+}
+
 pub fn run_tick(services: &Services, in_request: bool) -> ServerResult<()> {
     let mut id_bytes = [0u8; 16];
     fill_random(&mut id_bytes)?;
     let tick_id = new_operation_id(id_bytes);
     let started = services.now();
-    let mut turn = held_turn(services.state.begin_tick(&tick_id, started)?, &tick_id);
+    let initial = held_turn(services.state.begin_tick(&tick_id, started)?, &tick_id);
+    let mut late_cancels: BTreeMap<String, LateCancel> = BTreeMap::new();
+    let mut unreadable_pools: BTreeSet<String> = BTreeSet::new();
+    let (turn_released, tick_err) = run_tick_rounds(
+        services,
+        &tick_id,
+        started,
+        in_request,
+        initial,
+        &mut late_cancels,
+        &mut unreadable_pools,
+    );
+    if turn_released {
+        if in_request {
+            late_cancels.retain(|_, cancel| !unreadable_pools.contains(&cancel.pool_id));
+        }
+        run_late_cancels(services, started, late_cancels);
+    }
+    if let Some(err) = tick_err {
+        return Err(err);
+    }
+    if !in_request {
+        run_cleanups(services)?;
+    }
+    Ok(())
+}
+
+fn run_tick_rounds(
+    services: &Services,
+    tick_id: &str,
+    started: UtcTime,
+    in_request: bool,
+    mut turn: Option<TickTurn>,
+    late_cancels: &mut BTreeMap<String, LateCancel>,
+    unreadable_pools: &mut BTreeSet<String>,
+) -> (bool, Option<ServerError>) {
     let mut rounds: u64 = 0;
-    let mut late_cancels: BTreeMap<String, Arc<dyn Compute>> = BTreeMap::new();
-    let mut tick_err = None;
+    let mut turn_released = true;
     while let Some(active) = turn {
         rounds = rounds.saturating_add(1);
-        if let Err(err) = run_round(services, &tick_id, &active, &mut late_cancels) {
-            let _ = services
+        turn_released = false;
+        if let Err(err) = run_round(services, tick_id, &active, late_cancels, unreadable_pools) {
+            turn_released = services
                 .state
-                .end_tick(&tick_id, active.round, false, services.now());
-            tick_err = Some(err);
-            break;
+                .end_tick(tick_id, active.round, false, services.now())
+                .is_ok_and(|outcome| held_turn(outcome, tick_id).is_none());
+            return (turn_released, Some(err));
         }
         let now = services.now();
         let may_again = if in_request {
@@ -65,23 +105,18 @@ pub fn run_tick(services: &Services, in_request: bool) -> ServerResult<()> {
         };
         match services
             .state
-            .end_tick(&tick_id, active.round, may_again, now)
+            .end_tick(tick_id, active.round, may_again, now)
         {
-            Ok(outcome) => turn = held_turn(outcome, &tick_id),
-            Err(err) => {
-                tick_err = Some(err);
-                break;
+            Ok(outcome) => {
+                turn = held_turn(outcome, tick_id);
+                if turn.is_none() {
+                    turn_released = true;
+                }
             }
+            Err(err) => return (false, Some(err)),
         }
     }
-    run_late_cancels(services, started, late_cancels);
-    if let Some(err) = tick_err {
-        return Err(err);
-    }
-    if !in_request {
-        run_cleanups(services)?;
-    }
-    Ok(())
+    (turn_released, None)
 }
 
 fn held_turn(outcome: Outcome<TickTurn>, tick_id: &str) -> Option<TickTurn> {
@@ -95,11 +130,17 @@ fn run_round(
     services: &Services,
     tick_id: &str,
     turn: &TickTurn,
-    late_cancels: &mut BTreeMap<String, Arc<dyn Compute>>,
+    late_cancels: &mut BTreeMap<String, LateCancel>,
+    unreadable_pools: &mut BTreeSet<String>,
 ) -> ServerResult<()> {
-    let needs_replan = run_plan_pass(services, tick_id, turn, late_cancels)?;
-    if needs_replan {
-        let _ = run_plan_pass(services, tick_id, turn, late_cancels)?;
+    let pass1 = run_plan_pass(services, tick_id, turn, late_cancels, unreadable_pools)?;
+    let last = if pass1.replan {
+        run_plan_pass(services, tick_id, turn, late_cancels, unreadable_pools)?
+    } else {
+        pass1
+    };
+    if !last.mutated && !last.has_finalising {
+        return Ok(());
     }
     let after_snap = services.state.scheduler_snapshot(services.now())?;
     for job in &after_snap.jobs {
@@ -114,15 +155,31 @@ fn run_plan_pass(
     services: &Services,
     tick_id: &str,
     turn: &TickTurn,
-    late_cancels: &mut BTreeMap<String, Arc<dyn Compute>>,
-) -> ServerResult<bool> {
+    late_cancels: &mut BTreeMap<String, LateCancel>,
+    unreadable_pools: &mut BTreeSet<String>,
+) -> ServerResult<PassOutcome> {
     let mut snap = services.state.scheduler_snapshot(services.now())?;
-    let mut lookups = inspect_metal_pools(services, &mut snap)?;
-    inspect_cloud_pools(services, tick_id, &mut snap, &mut lookups, late_cancels)?;
+    let mut lookups = inspect_metal_pools(services, &mut snap, unreadable_pools)?;
+    inspect_cloud_pools(
+        services,
+        tick_id,
+        &mut snap,
+        &mut lookups,
+        late_cancels,
+        unreadable_pools,
+    )?;
+    let has_finalising = snap.jobs.iter().any(|j| j.state == JobState::Finalising);
     let now = services.now();
     let plan = scheduler::plan_tick(&services.settings, &snap, now)?;
     let mut replan = false;
+    let mut mutated = false;
     for action in plan.actions {
+        if !matches!(
+            action,
+            Action::CleanJob(_) | Action::CleanSession(_) | Action::CleanScene { .. }
+        ) {
+            mutated = true;
+        }
         if execute_action(
             services,
             tick_id,
@@ -135,12 +192,17 @@ fn run_plan_pass(
             replan = true;
         }
     }
-    Ok(replan)
+    Ok(PassOutcome {
+        replan,
+        mutated,
+        has_finalising,
+    })
 }
 
 fn inspect_metal_pools(
     services: &Services,
     snap: &mut Snapshot,
+    unreadable_pools: &mut BTreeSet<String>,
 ) -> ServerResult<BTreeMap<String, MachineLook>> {
     let mut lookups = BTreeMap::new();
     let now = services.now();
@@ -156,6 +218,7 @@ fn inspect_metal_pools(
             }
         ) {
             snap.unreadable.insert(pool_cfg.pool_id.clone());
+            unreadable_pools.insert(pool_cfg.pool_id.clone());
         }
     }
     let mut to_inspect: BTreeSet<(String, String)> = snap
@@ -267,7 +330,7 @@ fn execute_action(
     snap: &Snapshot,
     lookups: &BTreeMap<String, MachineLook>,
     action: Action,
-    late_cancels: &mut BTreeMap<String, Arc<dyn Compute>>,
+    late_cancels: &mut BTreeMap<String, LateCancel>,
 ) -> ServerResult<bool> {
     let now = services.now();
     match action {
@@ -332,7 +395,7 @@ fn execute_worker_action(
     lookups: &BTreeMap<String, MachineLook>,
     action: Action,
     now: UtcTime,
-    late_cancels: &mut BTreeMap<String, Arc<dyn Compute>>,
+    late_cancels: &mut BTreeMap<String, LateCancel>,
 ) -> ServerResult<bool> {
     match action {
         Action::MarkLost(worker_id) => {
@@ -390,7 +453,7 @@ fn cancel_execution(
     pool_id: &str,
     execution_id: &str,
     now: UtcTime,
-    late_cancels: &mut BTreeMap<String, Arc<dyn Compute>>,
+    late_cancels: &mut BTreeMap<String, LateCancel>,
 ) -> ServerResult<()> {
     let Some(pool_cfg) = services.settings.pool(pool_id) else {
         return Ok(());
@@ -430,7 +493,7 @@ fn stop_worker_action(
     lookups: &BTreeMap<String, MachineLook>,
     worker_id: &str,
     now: UtcTime,
-    late_cancels: &mut BTreeMap<String, Arc<dyn Compute>>,
+    late_cancels: &mut BTreeMap<String, LateCancel>,
 ) -> ServerResult<()> {
     let Some(worker) = snap.workers.iter().find(|w| w.worker_id == worker_id) else {
         return Ok(());
@@ -457,7 +520,7 @@ fn settle_worker_action(
     lookups: &BTreeMap<String, MachineLook>,
     worker_id: &str,
     now: UtcTime,
-    late_cancels: &mut BTreeMap<String, Arc<dyn Compute>>,
+    late_cancels: &mut BTreeMap<String, LateCancel>,
 ) -> ServerResult<()> {
     let Some(worker) = snap.workers.iter().find(|w| w.worker_id == worker_id) else {
         return Ok(());
@@ -485,7 +548,7 @@ fn correct_worker_action(
     lookups: &BTreeMap<String, MachineLook>,
     worker_id: &str,
     now: UtcTime,
-    late_cancels: &mut BTreeMap<String, Arc<dyn Compute>>,
+    late_cancels: &mut BTreeMap<String, LateCancel>,
 ) -> ServerResult<()> {
     if let Some(MachineLook::Active { execution_id }) = lookups.get(worker_id) {
         if let Some(worker) = services.state.read_worker(worker_id)?
@@ -556,7 +619,7 @@ fn launch_worker(
     turn: &TickTurn,
     snap: &Snapshot,
     action: &PlannedLaunch,
-    late_cancels: &mut BTreeMap<String, Arc<dyn Compute>>,
+    late_cancels: &mut BTreeMap<String, LateCancel>,
 ) -> ServerResult<bool> {
     let Some((image_slot, image_digest, api_url)) = launch_target(services, snap, &action.work)?
     else {
@@ -608,7 +671,7 @@ fn dispatch_worker_launch(
     image_digest: String,
     api_url: String,
     secret: &brender_core::models::SecretString,
-    late_cancels: &mut BTreeMap<String, Arc<dyn Compute>>,
+    late_cancels: &mut BTreeMap<String, LateCancel>,
 ) -> ServerResult<bool> {
     let Some(pool_cfg) = services.settings.pool(&worker.pool_id) else {
         return Ok(false);

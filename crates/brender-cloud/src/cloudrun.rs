@@ -5,12 +5,13 @@ use std::time::Duration;
 use brender_core::models::{ProviderTimes, UtcTime};
 use brender_core::settings::{Backend, Settings};
 use brender_protocol::types::WorkerId;
+use futures_util::stream::{self, StreamExt as _};
 use regex_lite::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
 use crate::google_auth::GoogleAuth;
-use crate::http::{build_client, read_bounded, validate_endpoint};
+use crate::http::{read_bounded, shared_cloud_client, validate_endpoint};
 use crate::ports::{
     BoxFuture, CloudError, Compute, ComputeLookup, LaunchOutcome, LaunchRequest, ListError,
     Listing, Machine, MachineFields, MachineState, what_matters_first,
@@ -20,8 +21,8 @@ pub const DEPLOYMENT_LABEL: &str = "brender-deployment";
 pub const DEFAULT_API_BASE: &str = "https://run.googleapis.com/v2/";
 pub const EXECUTIONS_FIELDS: &str = "nextPageToken,executions(name,labels,createTime,startTime,completionTime,conditions(type,state,lastTransitionTime),template(containers(env(name,value))))";
 const IMAGE_SLOTS: u8 = 4;
+const SLOT_LIST_CONCURRENCY: usize = 12;
 const PAGE_SIZE: &str = "1000";
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CLOUDRUN_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const CONDITION_SUCCEEDED: &str = "CONDITION_SUCCEEDED";
@@ -169,6 +170,18 @@ struct RunBody<'a> {
     overrides: RunOverrides<'a>,
 }
 
+struct SlotActiveOutcome {
+    machines: BTreeMap<String, Machine>,
+    over: Vec<(String, String, ExecutionDoc)>,
+    error: Option<String>,
+}
+
+struct SlotFindOutcome {
+    found: BTreeMap<String, Machine>,
+    saw: bool,
+    error: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct CloudRunCompute {
     deployment: String,
@@ -194,7 +207,7 @@ impl CloudRunCompute {
             .filter(|p| !p.is_empty())
             .ok_or_else(|| CloudError::Config("gcp_project is needed".into()))?;
         validate_endpoint(api_base, false)?;
-        let http = build_client(CONNECT_TIMEOUT, REQUEST_TIMEOUT)?;
+        let http = shared_cloud_client()?;
         let mut jobs = BTreeMap::new();
         for pool in &settings.pools {
             if pool.backend != Backend::CloudRun {
@@ -261,6 +274,7 @@ impl CloudRunCompute {
         let resp = match self
             .http
             .post(url)
+            .timeout(REQUEST_TIMEOUT)
             .bearer_auth(token.expose())
             .json(&body)
             .send()
@@ -287,6 +301,7 @@ impl CloudRunCompute {
         let resp = self
             .http
             .get(url)
+            .timeout(REQUEST_TIMEOUT)
             .bearer_auth(token.expose())
             .send()
             .await
@@ -320,21 +335,47 @@ impl CloudRunCompute {
 
     async fn list_active_impl(&self) -> Result<Listing, ListError> {
         let looked_at = UtcTime::now();
+        let futs: Vec<_> = self
+            .jobs
+            .iter()
+            .map(|((pool_id, _), job)| self.collect_one_slot_active(pool_id, job))
+            .collect();
+        let outcomes: Vec<SlotActiveOutcome> = stream::iter(futs)
+            .buffered(SLOT_LIST_CONCURRENCY)
+            .collect()
+            .await;
         let mut machines: BTreeMap<String, Machine> = BTreeMap::new();
         let mut over: Vec<(String, String, ExecutionDoc)> = Vec::new();
-        for ((pool_id, _), job) in &self.jobs {
-            if let Err(err) = self
-                .collect_slot_active(pool_id, job, &mut machines, &mut over)
-                .await
-            {
-                return Err(self.build_list_error(err, machines, over));
+        let mut first_error: Option<String> = None;
+        for outcome in outcomes {
+            machines.extend(outcome.machines);
+            over.extend(outcome.over);
+            if first_error.is_none() {
+                first_error = outcome.error;
             }
+        }
+        if let Some(err) = first_error {
+            return Err(self.build_list_error(err, machines, over));
         }
         Ok(Listing {
             machines: machines.into_values().collect(),
             looked_at,
             shutting_down: Vec::new(),
         })
+    }
+
+    async fn collect_one_slot_active(&self, pool_id: &str, job: &str) -> SlotActiveOutcome {
+        let mut machines = BTreeMap::new();
+        let mut over = Vec::new();
+        let error = self
+            .collect_slot_active(pool_id, job, &mut machines, &mut over)
+            .await
+            .err();
+        SlotActiveOutcome {
+            machines,
+            over,
+            error,
+        }
     }
 
     async fn collect_slot_active(
@@ -373,23 +414,50 @@ impl CloudRunCompute {
 
     async fn find_impl(&self, worker_id: &WorkerId) -> ComputeLookup {
         let looked_at = UtcTime::now();
+        let futs: Vec<_> = self
+            .jobs
+            .iter()
+            .map(|((pool_id, _), job)| self.scan_one_slot_for_worker(pool_id, job, worker_id))
+            .collect();
+        let outcomes: Vec<SlotFindOutcome> = stream::iter(futs)
+            .buffered(SLOT_LIST_CONCURRENCY)
+            .collect()
+            .await;
         let mut found: BTreeMap<String, Machine> = BTreeMap::new();
         let mut saw = false;
-        for ((pool_id, _), job) in &self.jobs {
-            if let Err(err) = self
-                .scan_slot_for_worker(pool_id, job, worker_id, &mut found, &mut saw)
-                .await
-            {
-                return ComputeLookup::CouldNotLook {
-                    reason: err,
-                    saw_a_machine: saw,
-                };
+        let mut first_error: Option<String> = None;
+        for outcome in outcomes {
+            found.extend(outcome.found);
+            saw |= outcome.saw;
+            if first_error.is_none() {
+                first_error = outcome.error;
             }
+        }
+        if let Some(reason) = first_error {
+            return ComputeLookup::CouldNotLook {
+                reason,
+                saw_a_machine: saw,
+            };
         }
         if let Some(best) = found.into_values().min_by_key(what_matters_first) {
             return ComputeLookup::Found(best);
         }
         ComputeLookup::NotThere { looked_at }
+    }
+
+    async fn scan_one_slot_for_worker(
+        &self,
+        pool_id: &str,
+        job: &str,
+        worker_id: &WorkerId,
+    ) -> SlotFindOutcome {
+        let mut found = BTreeMap::new();
+        let mut saw = false;
+        let error = self
+            .scan_slot_for_worker(pool_id, job, worker_id, &mut found, &mut saw)
+            .await
+            .err();
+        SlotFindOutcome { found, saw, error }
     }
 
     async fn scan_slot_for_worker(
@@ -446,6 +514,7 @@ impl CloudRunCompute {
         let resp = self
             .http
             .get(url)
+            .timeout(REQUEST_TIMEOUT)
             .bearer_auth(token.expose())
             .query(&query)
             .send()
@@ -479,6 +548,7 @@ impl CloudRunCompute {
         match self
             .http
             .post(url)
+            .timeout(REQUEST_TIMEOUT)
             .bearer_auth(token.expose())
             .json(&serde_json::json!({}))
             .send()

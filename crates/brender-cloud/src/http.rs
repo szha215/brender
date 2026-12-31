@@ -1,3 +1,4 @@
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use reqwest::{Client, Response, redirect, retry};
@@ -6,29 +7,75 @@ use url::Url;
 
 use crate::ports::CloudError;
 
-pub fn build_client(connect_timeout: Duration, timeout: Duration) -> Result<Client, CloudError> {
-    let mut roots = rustls::RootCertStore::empty();
-    let native = rustls_native_certs::load_native_certs();
-    let _ = roots.add_parsable_certificates(native.certs);
-    let provider = rustls::crypto::aws_lc_rs::default_provider();
-    let tls = rustls::ClientConfig::builder_with_provider(provider.into())
-        .with_safe_default_protocol_versions()
-        .map_err(|_| CloudError::Config("could not initialize TLS configuration".into()))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Client::builder()
-        .use_preconfigured_tls(tls)
-        .no_proxy()
-        .no_gzip()
-        .no_brotli()
-        .no_deflate()
-        .no_zstd()
-        .redirect(redirect::Policy::none())
-        .retry(retry::never())
-        .connect_timeout(connect_timeout)
-        .timeout(timeout)
-        .build()
-        .map_err(|_| CloudError::Config("could not initialize HTTP client".into()))
+const SHARED_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const METADATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const METADATA_TIMEOUT: Duration = Duration::from_secs(5);
+const POOL_MAX_IDLE_PER_HOST: usize = 32;
+
+pub fn shared_tls_config() -> Result<Arc<rustls::ClientConfig>, CloudError> {
+    static TLS: OnceLock<Result<Arc<rustls::ClientConfig>, &'static str>> = OnceLock::new();
+    let entry = TLS.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        let native = rustls_native_certs::load_native_certs();
+        let _ = roots.add_parsable_certificates(native.certs);
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        rustls::ClientConfig::builder_with_provider(provider.into())
+            .with_safe_default_protocol_versions()
+            .map_err(|_| "could not initialize TLS configuration")
+            .map(|builder| Arc::new(builder.with_root_certificates(roots).with_no_client_auth()))
+    });
+    match entry {
+        Ok(cfg) => Ok(Arc::clone(cfg)),
+        Err(msg) => Err(CloudError::Config((*msg).to_owned())),
+    }
+}
+
+pub fn shared_cloud_client() -> Result<Client, CloudError> {
+    static CLIENT: OnceLock<Result<Client, &'static str>> = OnceLock::new();
+    let entry = CLIENT.get_or_init(|| {
+        let tls = shared_tls_config().map_err(|_| "could not initialize TLS configuration")?;
+        Client::builder()
+            .use_preconfigured_tls((*tls).clone())
+            .no_proxy()
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd()
+            .redirect(redirect::Policy::none())
+            .retry(retry::never())
+            .connect_timeout(SHARED_CONNECT_TIMEOUT)
+            .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
+            .build()
+            .map_err(|_| "could not initialize HTTP client")
+    });
+    match entry {
+        Ok(client) => Ok(client.clone()),
+        Err(msg) => Err(CloudError::Config((*msg).to_owned())),
+    }
+}
+
+pub fn shared_metadata_client() -> Result<Client, CloudError> {
+    static CLIENT: OnceLock<Result<Client, &'static str>> = OnceLock::new();
+    let entry = CLIENT.get_or_init(|| {
+        let tls = shared_tls_config().map_err(|_| "could not initialize TLS configuration")?;
+        Client::builder()
+            .use_preconfigured_tls((*tls).clone())
+            .no_proxy()
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd()
+            .redirect(redirect::Policy::none())
+            .retry(retry::never())
+            .connect_timeout(METADATA_CONNECT_TIMEOUT)
+            .timeout(METADATA_TIMEOUT)
+            .build()
+            .map_err(|_| "could not initialize metadata HTTP client")
+    });
+    match entry {
+        Ok(client) => Ok(client.clone()),
+        Err(msg) => Err(CloudError::Config((*msg).to_owned())),
+    }
 }
 
 pub fn validate_endpoint(raw: &str, allow_metadata: bool) -> Result<Url, CloudError> {

@@ -23,20 +23,21 @@ use url::Url;
 use crate::google_auth::GoogleAuth;
 use crate::hex::{decode as decode_hex, encode_lower, sha256_hex, uri_encode};
 use crate::http::{
-    build_client, read_bounded, read_json_bounded, read_text_bounded, validate_endpoint,
+    read_bounded, read_json_bounded, read_text_bounded, shared_cloud_client, validate_endpoint,
 };
 use crate::ports::{BoxFuture, CloudBlobs, CloudError, SignedPut};
 
 pub const DEFAULT_API_BASE: &str = "https://storage.googleapis.com/storage/v1";
 pub const DEFAULT_UPLOAD_BASE: &str = "https://storage.googleapis.com/upload/storage/v1";
 pub const DEFAULT_SIGN_ORIGIN: &str = "https://storage.googleapis.com";
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_SIGNED_URL_SECONDS: Seconds = 604_800;
 const STREAM_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_META_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
+const ASSEMBLE_CHUNK_CONCURRENCY: usize = 16;
 
 #[derive(Clone, Debug)]
 pub struct GcsEndpoints {
@@ -106,7 +107,7 @@ pub struct GcsBlobs {
     sign_host: String,
     auth: GoogleAuth,
     http: Client,
-    upload_http: Client,
+    request_timeout: Duration,
 }
 
 impl GcsBlobs {
@@ -148,9 +149,15 @@ impl GcsBlobs {
             sign_origin: endpoints.sign_origin.trim_end_matches('/').to_owned(),
             sign_host,
             auth,
-            http: build_client(CONNECT_TIMEOUT, DEFAULT_TIMEOUT)?,
-            upload_http: build_client(CONNECT_TIMEOUT, UPLOAD_TIMEOUT)?,
+            http: shared_cloud_client()?,
+            request_timeout: DEFAULT_TIMEOUT,
         })
+    }
+
+    #[must_use]
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
     }
 
     pub async fn sign_v4_at(
@@ -294,13 +301,14 @@ impl GcsBlobs {
         let resp = self
             .http
             .get(url)
+            .timeout(self.request_timeout)
             .bearer_auth(token.expose())
             .send()
             .await
             .map_err(|err| blobs_err(classify_reqwest_error(&err)))?;
         let status = resp.status();
         if status.as_u16() == 404 {
-            let body = read_text_bounded(resp, MAX_META_BYTES)
+            let body = read_text_bounded(resp, MAX_ERROR_BODY_BYTES)
                 .await
                 .unwrap_or_default();
             if self.says_missing(&body, key.as_ref()) {
@@ -340,6 +348,7 @@ impl GcsBlobs {
         );
         self.http
             .post(url)
+            .timeout(self.request_timeout)
             .bearer_auth(token.expose())
             .header("Content-Type", "application/octet-stream")
             .body(data)
@@ -402,6 +411,7 @@ impl GcsBlobs {
             let resp = self
                 .http
                 .get(url)
+                .timeout(self.request_timeout)
                 .bearer_auth(token.expose())
                 .send()
                 .await
@@ -459,6 +469,7 @@ impl GcsBlobs {
         let resp = self
             .http
             .delete(url)
+            .timeout(self.request_timeout)
             .bearer_auth(token.expose())
             .send()
             .await
@@ -468,7 +479,7 @@ impl GcsBlobs {
             return Ok(false);
         }
         if status == 404 {
-            let body = read_text_bounded(resp, MAX_META_BYTES)
+            let body = read_text_bounded(resp, MAX_ERROR_BODY_BYTES)
                 .await
                 .unwrap_or_default();
             if self.says_missing(&body, key.as_ref()) {
@@ -562,31 +573,154 @@ impl GcsBlobs {
             .map_err(|_| blobs_err("TempFileJoinError"))?
             .map_err(|_| blobs_err("TempFileError"))?;
         let mut staged = tokio::fs::File::from_std(std_file);
-        let mut scene_hasher = Sha256Hasher::new();
-        let mut scene_md5 = Md5Hasher::new();
-        let mut total_bytes = 0u64;
-        for chunk_sha in chunks {
-            let chunk_key = chunk_blob_key(project_id, chunk_sha)?;
-            self.stream_chunk_into(
-                &chunk_key,
-                chunk_sha,
-                expected_size,
-                &mut staged,
-                (&mut scene_hasher, &mut scene_md5),
-                &mut total_bytes,
-            )
+        let (total_bytes, actual_sha, assembled_md5) = self
+            .stream_chunks_to_file(project_id, chunks, expected_size, &mut staged)
             .await?;
-        }
         staged.flush().await.map_err(|_| blobs_err("FlushError"))?;
-        let actual_sha = encode_lower(&scene_hasher.finalize());
         if total_bytes != expected_size || actual_sha != expected_sha256.as_ref() {
             return Err(CloudError::ChunkMismatch(
                 "assembled scene checksum or size mismatch".into(),
             ));
         }
-        let assembled_md5 = encode_lower(&scene_md5.finalize());
         self.upload_staged_file(target_key, staged, total_bytes, &assembled_md5)
             .await
+    }
+
+    async fn stream_chunks_to_file(
+        &self,
+        project_id: &ProjectId,
+        chunks: &[Sha256],
+        expected_size: u64,
+        staged: &mut tokio::fs::File,
+    ) -> Result<(u64, String, String), CloudError> {
+        let max_chunk = u64::try_from(MAX_SCENE_CHUNK_BYTES)
+            .unwrap_or(1_048_576)
+            .min(expected_size);
+        let mut join_set = tokio::task::JoinSet::new();
+        let mut ready: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+        let mut next_spawn = 0usize;
+        let mut next_write = 0usize;
+        let mut scene_hasher = Sha256Hasher::new();
+        let mut scene_md5 = Md5Hasher::new();
+        let mut total_bytes = 0u64;
+        self.fill_chunk_tasks(
+            &mut join_set,
+            0,
+            &mut next_spawn,
+            project_id,
+            chunks,
+            max_chunk,
+        );
+        while let Some(joined) = join_set.join_next().await {
+            let Ok((idx, Ok(bytes))) = joined else {
+                join_set.abort_all();
+                return Err(match joined {
+                    Ok((_, Err(err))) => err,
+                    Ok((_, Ok(_))) | Err(_) => blobs_err("ChunkTaskJoinError"),
+                });
+            };
+            ready.insert(idx, bytes);
+            if let Err(err) = drain_ready_chunks(
+                &mut ready,
+                &mut next_write,
+                expected_size,
+                staged,
+                (&mut scene_hasher, &mut scene_md5),
+                &mut total_bytes,
+            )
+            .await
+            {
+                join_set.abort_all();
+                return Err(err);
+            }
+            let buf = ready.len();
+            self.fill_chunk_tasks(
+                &mut join_set,
+                buf,
+                &mut next_spawn,
+                project_id,
+                chunks,
+                max_chunk,
+            );
+        }
+        Ok((
+            total_bytes,
+            encode_lower(&scene_hasher.finalize()),
+            encode_lower(&scene_md5.finalize()),
+        ))
+    }
+
+    fn fill_chunk_tasks(
+        &self,
+        join_set: &mut tokio::task::JoinSet<(usize, Result<Vec<u8>, CloudError>)>,
+        buffered_count: usize,
+        next_spawn: &mut usize,
+        project_id: &ProjectId,
+        chunks: &[Sha256],
+        max_chunk: u64,
+    ) {
+        while join_set.len() + buffered_count < ASSEMBLE_CHUNK_CONCURRENCY
+            && let Some(chunk_sha) = chunks.get(*next_spawn)
+        {
+            let idx = *next_spawn;
+            *next_spawn += 1;
+            let blobs = self.clone();
+            let pid = project_id.clone();
+            let sha = chunk_sha.clone();
+            join_set.spawn(async move {
+                let res = blobs.fetch_verified_chunk(&pid, &sha, max_chunk).await;
+                (idx, res)
+            });
+        }
+    }
+
+    async fn fetch_verified_chunk(
+        &self,
+        project_id: &ProjectId,
+        expected_chunk_sha: &Sha256,
+        max_chunk: u64,
+    ) -> Result<Vec<u8>, CloudError> {
+        let chunk_key = chunk_blob_key(project_id, expected_chunk_sha)?;
+        let resp = self
+            .fetch_chunk_response(&chunk_key, expected_chunk_sha)
+            .await?;
+        if let Some(len) = resp.content_length()
+            && len > max_chunk
+        {
+            return Err(CloudError::ChunkMismatch(
+                "chunk or assembled scene exceeds expected size".into(),
+            ));
+        }
+        let mut chunk_hasher = Sha256Hasher::new();
+        let mut chunk_bytes = 0u64;
+        let initial = resp
+            .content_length()
+            .and_then(|n| usize::try_from(n).ok())
+            .map_or(0, |n| {
+                n.min(usize::try_from(max_chunk).unwrap_or(1_048_576))
+            });
+        let mut out = Vec::with_capacity(initial);
+        let mut bytes_stream = resp.bytes_stream();
+        while let Some(part) = bytes_stream.next().await {
+            let bytes = part.map_err(|_| blobs_err("StreamReadError"))?;
+            let len = u64::try_from(bytes.len()).map_err(|_| blobs_err("SizeOverflow"))?;
+            chunk_bytes = chunk_bytes
+                .checked_add(len)
+                .ok_or_else(|| CloudError::ChunkMismatch("chunk size overflow".into()))?;
+            if chunk_bytes > max_chunk {
+                return Err(CloudError::ChunkMismatch(
+                    "chunk or assembled scene exceeds expected size".into(),
+                ));
+            }
+            chunk_hasher.update(&bytes);
+            out.extend_from_slice(&bytes);
+        }
+        if encode_lower(&chunk_hasher.finalize()) != expected_chunk_sha.as_ref() {
+            return Err(CloudError::ChunkMismatch(
+                "stored chunk checksum mismatch".into(),
+            ));
+        }
+        Ok(out)
     }
 
     async fn fetch_chunk_response(
@@ -604,13 +738,14 @@ impl GcsBlobs {
         let resp = self
             .http
             .get(url)
+            .timeout(self.request_timeout)
             .bearer_auth(token.expose())
             .send()
             .await
             .map_err(|err| blobs_err(classify_reqwest_error(&err)))?;
         let status = resp.status();
         if status.as_u16() == 404 {
-            let body = read_text_bounded(resp, MAX_META_BYTES)
+            let body = read_text_bounded(resp, MAX_ERROR_BODY_BYTES)
                 .await
                 .unwrap_or_default();
             if self.says_missing(&body, chunk_key.as_ref()) {
@@ -622,52 +757,6 @@ impl GcsBlobs {
             return Err(blobs_err(&format!("HTTP {}", status.as_u16())));
         }
         Ok(resp)
-    }
-
-    async fn stream_chunk_into(
-        &self,
-        chunk_key: &BlobKey,
-        expected_chunk_sha: &Sha256,
-        expected_scene_size: u64,
-        staged: &mut tokio::fs::File,
-        hashers: (&mut Sha256Hasher, &mut Md5Hasher),
-        total_bytes: &mut u64,
-    ) -> Result<(), CloudError> {
-        let resp = self
-            .fetch_chunk_response(chunk_key, expected_chunk_sha)
-            .await?;
-        let max_chunk = u64::try_from(MAX_SCENE_CHUNK_BYTES).unwrap_or(1_048_576);
-        let mut chunk_hasher = Sha256Hasher::new();
-        let mut chunk_bytes = 0u64;
-        let mut stream = resp.bytes_stream();
-        while let Some(part) = stream.next().await {
-            let bytes = part.map_err(|_| blobs_err("StreamReadError"))?;
-            let len = u64::try_from(bytes.len()).map_err(|_| blobs_err("SizeOverflow"))?;
-            chunk_bytes = chunk_bytes
-                .checked_add(len)
-                .ok_or_else(|| CloudError::ChunkMismatch("chunk size overflow".into()))?;
-            *total_bytes = total_bytes
-                .checked_add(len)
-                .ok_or_else(|| CloudError::ChunkMismatch("scene size overflow".into()))?;
-            if chunk_bytes > max_chunk || *total_bytes > expected_scene_size {
-                return Err(CloudError::ChunkMismatch(
-                    "chunk or assembled scene exceeds expected size".into(),
-                ));
-            }
-            chunk_hasher.update(&bytes);
-            hashers.0.update(&bytes);
-            hashers.1.update(&bytes);
-            staged
-                .write_all(&bytes)
-                .await
-                .map_err(|_| blobs_err("TempWriteError"))?;
-        }
-        if encode_lower(&chunk_hasher.finalize()) != expected_chunk_sha.as_ref() {
-            return Err(CloudError::ChunkMismatch(
-                "stored chunk checksum mismatch".into(),
-            ));
-        }
-        Ok(())
     }
 
     async fn upload_staged_file(
@@ -700,8 +789,9 @@ impl GcsBlobs {
             }
         });
         let resp = self
-            .upload_http
+            .http
             .post(url)
+            .timeout(UPLOAD_TIMEOUT)
             .bearer_auth(token.expose())
             .header("Content-Type", "application/octet-stream")
             .header("Content-Length", total_bytes.to_string())
@@ -845,6 +935,35 @@ impl CloudBlobs for GcsBlobs {
     fn prune_expired_chunks(&self, max_age: Duration) -> BoxFuture<'_, Result<usize, CloudError>> {
         Box::pin(self.prune_expired_chunks_impl(max_age))
     }
+}
+
+async fn drain_ready_chunks(
+    ready: &mut BTreeMap<usize, Vec<u8>>,
+    next_write: &mut usize,
+    expected_size: u64,
+    staged: &mut tokio::fs::File,
+    hashers: (&mut Sha256Hasher, &mut Md5Hasher),
+    total_bytes: &mut u64,
+) -> Result<(), CloudError> {
+    while let Some(bytes) = ready.remove(next_write) {
+        let len = u64::try_from(bytes.len()).map_err(|_| blobs_err("SizeOverflow"))?;
+        *total_bytes = total_bytes
+            .checked_add(len)
+            .ok_or_else(|| CloudError::ChunkMismatch("scene size overflow".into()))?;
+        if *total_bytes > expected_size {
+            return Err(CloudError::ChunkMismatch(
+                "chunk or assembled scene exceeds expected size".into(),
+            ));
+        }
+        hashers.0.update(&bytes);
+        hashers.1.update(&bytes);
+        staged
+            .write_all(&bytes)
+            .await
+            .map_err(|_| blobs_err("TempWriteError"))?;
+        *next_write += 1;
+    }
+    Ok(())
 }
 
 fn verify_conflict_digest(

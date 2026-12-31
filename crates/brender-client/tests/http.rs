@@ -34,6 +34,7 @@ struct Server {
 }
 
 struct Exchange {
+    first_line: String,
     stream: TcpStream,
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
@@ -66,11 +67,17 @@ impl Server {
     }
 
     async fn accept(&self, route: &str) -> Test<Exchange> {
+        let exchange = self.accept_any().await?;
+        assert_eq!(exchange.first_line, format!("{route} HTTP/1.1"));
+        Ok(exchange)
+    }
+
+    async fn accept_any(&self) -> Test<Exchange> {
         let (stream, _) = timeout(Duration::from_secs(5), self.listener.accept()).await??;
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         reader.read_line(&mut line).await?;
-        assert_eq!(line.trim_end(), format!("{route} HTTP/1.1"));
+        let first_line = line.trim_end().to_owned();
         let mut headers = BTreeMap::new();
         loop {
             line.clear();
@@ -88,7 +95,7 @@ impl Server {
             .unwrap_or(0);
         let mut body = vec![0; len];
         reader.read_exact(&mut body).await?;
-        if route.contains(" /v1/") && route != "GET /v1/health" {
+        if first_line.contains(" /v1/") && !first_line.starts_with("GET /v1/health ") {
             assert!(
                 headers
                     .get("authorization")
@@ -98,6 +105,7 @@ impl Server {
             assert!(!headers.contains_key("authorization"));
         }
         Ok(Exchange {
+            first_line,
             stream: reader.into_inner(),
             headers,
             body,

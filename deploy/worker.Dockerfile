@@ -13,8 +13,8 @@ COPY xtask xtask
 RUN --mount=type=cache,id=brender-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=brender-cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=brender-cargo-target,target=/source/target \
-    cargo build --release --locked --bin brender \
-    && install -m 755 target/release/brender /usr/local/bin/brender
+    cargo build --release --locked --bin brender-worker \
+    && install -m 755 target/release/brender-worker /usr/local/bin/brender-worker
 
 # Dedicated stage so the Blender .tar.xz archive never enters any final layer.
 FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS blender-archive
@@ -45,9 +45,9 @@ COPY --from=blender-archive /opt/blender /opt/blender
 COPY --chmod=755 runtime/blender/start.py runtime/blender/LICENSE /opt/brender-runner/
 COPY --chmod=755 runtime/blender/brender_runner /opt/brender-runner/brender_runner
 COPY --chmod=755 runtime/blender/optix /opt/brender-runner/optix
-COPY --from=builder /usr/local/bin/brender /usr/local/bin/brender
+COPY --from=builder /usr/local/bin/brender-worker /usr/local/bin/brender-worker
 # Exec form so PID 1 receives SIGTERM directly.
-ENTRYPOINT ["/usr/local/bin/brender", "worker", "run"]
+ENTRYPOINT ["/usr/local/bin/brender-worker"]
 
 # Marker enables CPU rendering strictly in the test target.
 FROM runner AS test

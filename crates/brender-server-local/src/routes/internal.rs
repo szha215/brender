@@ -17,7 +17,11 @@ pub async fn run_tick(
     services
         .blocking(|svc| {
             driver::run_tick(&svc, false)?;
-            let _ = svc.publish_fleet_sync();
+            if svc.fleet.has_subscribers() {
+                let _ = svc.publish_fleet_sync();
+            } else {
+                svc.fleet.invalidate_replay();
+            }
             Ok(())
         })
         .await?;

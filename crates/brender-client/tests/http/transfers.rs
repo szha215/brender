@@ -968,3 +968,132 @@ async fn zstd_download_rejects_truncated_frame_and_trailing_garbage() -> Test {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn chunked_upload_multi_wave_per_chunk_deadline_and_fail_closed_without_commit() -> Test {
+    let mut raw = b"BLENDER-v300".to_vec();
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    while raw.len() < 1_600_000 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        raw.extend_from_slice(&state.to_le_bytes());
+    }
+    assert_multi_wave_chunked_upload(&raw).await?;
+    assert_chunk_put_failure_aborts_without_commit(&raw).await
+}
+
+async fn assert_multi_wave_chunked_upload(raw: &[u8]) -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?.with_deadline(Duration::from_millis(450));
+    let serve = async {
+        let plan_req = server.accept("POST /v1/scenes/chunks/plan").await?;
+        let plan_json: serde_json::Value = serde_json::from_slice(&plan_req.body)?;
+        let sha = plan_json
+            .get("sha256")
+            .and_then(|v| v.as_str())
+            .ok_or("missing sha256")?
+            .to_owned();
+        let chunks: Vec<String> = plan_json
+            .get("chunks")
+            .and_then(|v| v.as_array())
+            .ok_or("missing chunks")?
+            .iter()
+            .filter_map(|c| {
+                c.get("sha256")
+                    .and_then(|s| s.as_str())
+                    .map(ToOwned::to_owned)
+            })
+            .collect();
+        assert!(chunks.len() >= 10);
+        plan_req
+            .answer(
+                200,
+                json!({"status": "uploading", "sha256": sha, "missing": chunks}),
+            )
+            .await?;
+        let mut wave1 = Vec::with_capacity(8);
+        for _ in 0..8 {
+            wave1.push(server.accept_any().await?);
+        }
+        sleep(Duration::from_millis(260)).await;
+        for req in wave1 {
+            assert!(req.first_line.starts_with("PUT /v1/scenes/chunks/"));
+            req.bytes(204, "", b"").await?;
+        }
+        let mut wave2 = Vec::new();
+        for _ in 8..chunks.len() {
+            wave2.push(server.accept_any().await?);
+        }
+        sleep(Duration::from_millis(260)).await;
+        for req in wave2 {
+            assert!(req.first_line.starts_with("PUT /v1/scenes/chunks/"));
+            req.bytes(204, "", b"").await?;
+        }
+        let commit = server.accept("POST /v1/scenes/chunks/commit").await?;
+        commit
+            .answer(200, json!({"sha256": sha, "state": "ready"}))
+            .await
+    };
+    let (res, wire) = tokio::join!(api.upload_scene_bytes(raw), serve);
+    wire?;
+    assert_eq!(res?.state, SceneState::Ready);
+    Ok(())
+}
+
+async fn assert_chunk_put_failure_aborts_without_commit(raw: &[u8]) -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?;
+    let saw_commit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_commit_srv = std::sync::Arc::clone(&saw_commit);
+    let serve = async move {
+        let plan_req = server.accept("POST /v1/scenes/chunks/plan").await?;
+        let plan_json: serde_json::Value = serde_json::from_slice(&plan_req.body)?;
+        let sha = plan_json
+            .get("sha256")
+            .and_then(|v| v.as_str())
+            .ok_or("missing sha256")?
+            .to_owned();
+        let chunks: Vec<String> = plan_json
+            .get("chunks")
+            .and_then(|v| v.as_array())
+            .ok_or("missing chunks")?
+            .iter()
+            .filter_map(|c| {
+                c.get("sha256")
+                    .and_then(|s| s.as_str())
+                    .map(ToOwned::to_owned)
+            })
+            .collect();
+        plan_req
+            .answer(
+                200,
+                json!({"status": "uploading", "sha256": sha, "missing": chunks}),
+            )
+            .await?;
+        let first = server.accept_any().await?;
+        first
+            .answer(
+                400,
+                json!({"code": "invalid_request", "message": "chunk rejected"}),
+            )
+            .await?;
+        while let Ok(Ok(req)) =
+            tokio::time::timeout(Duration::from_millis(120), server.accept_any()).await
+        {
+            if req.first_line.starts_with("POST /v1/scenes/chunks/commit") {
+                saw_commit_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let _ = req.bytes(204, "", b"").await;
+        }
+        Test::Ok(())
+    };
+    let (res, wire) = tokio::join!(api.upload_scene_bytes(raw), serve);
+    wire?;
+    assert!(matches!(
+        res,
+        Err(ClientError::Refused(err)) if err.code == "invalid_request"
+    ));
+    assert!(!saw_commit.load(std::sync::atomic::Ordering::SeqCst));
+    Ok(())
+}

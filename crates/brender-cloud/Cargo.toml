@@ -25,7 +25,7 @@ serde_urlencoded = "0.7"
 sha2 = { version = "0.11", default-features = false }
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["fs", "io-util", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "rt", "sync", "time"] }
 url = "2"
 zstd-native = "0.5.1"
 

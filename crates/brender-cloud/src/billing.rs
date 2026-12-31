@@ -14,15 +14,13 @@ use serde_json::Value;
 use crate::decimal::FixedDecimal;
 use crate::google_auth::GoogleAuth;
 use crate::hex::uri_encode;
-use crate::http::{build_client, read_json_bounded, validate_endpoint};
+use crate::http::{read_json_bounded, shared_cloud_client, validate_endpoint};
 use crate::ports::{BillReader, BoxFuture, CloudError};
 
 pub const DEPLOYMENT_LABEL: &str = "brender-deployment";
 pub const POOL_LABEL: &str = "brender-pool";
 pub const DEFAULT_API_BASE: &str = "https://bigquery.googleapis.com/bigquery/v2";
 const MOST_SECONDS: u64 = 30;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(MOST_SECONDS);
 const MAX_BIGQUERY_PAGE_BYTES: usize = 32 * 1024 * 1024;
 const INITIAL_POLL_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_POLL_BACKOFF: Duration = Duration::from_millis(500);
@@ -177,7 +175,7 @@ impl BigQueryBilling {
             .get(&settings.bill_time_zone)
             .map_err(|_| CloudError::Config("unknown bill_time_zone".into()))?;
         validate_endpoint(api_base, false)?;
-        let http = build_client(CONNECT_TIMEOUT, REQUEST_TIMEOUT)?;
+        let http = shared_cloud_client()?;
         Ok(Self {
             gcp_project: gcp_project.to_owned(),
             deployment_name: settings.deployment_name.clone(),

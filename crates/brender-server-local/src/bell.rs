@@ -76,6 +76,7 @@ pub struct StoredFleetEvent {
 struct FleetState {
     next_seq: u64,
     last: Option<FleetSnapshot>,
+    last_worker_projects: BTreeMap<String, String>,
     history: VecDeque<StoredFleetEvent>,
 }
 
@@ -91,6 +92,7 @@ impl Default for FleetHub {
             state: Mutex::new(FleetState {
                 next_seq: 1,
                 last: None,
+                last_worker_projects: BTreeMap::new(),
                 history: VecDeque::with_capacity(MAX_FLEET_HISTORY),
             }),
             tx,
@@ -99,6 +101,39 @@ impl Default for FleetHub {
 }
 
 impl FleetHub {
+    #[must_use]
+    pub fn has_subscribers(&self) -> bool {
+        self.tx.receiver_count() > 0
+    }
+
+    #[must_use]
+    pub fn seed_baseline(
+        &self,
+        snapshot: FleetSnapshot,
+        worker_projects: BTreeMap<String, String>,
+    ) -> (FleetSnapshot, BTreeMap<String, String>) {
+        let Ok(mut state) = self.state.lock() else {
+            return (snapshot, worker_projects);
+        };
+        if let Some(existing) = &state.last {
+            return (existing.clone(), state.last_worker_projects.clone());
+        }
+        state.last = Some(snapshot.clone());
+        state.last_worker_projects = worker_projects.clone();
+        (snapshot, worker_projects)
+    }
+
+    pub fn invalidate_replay(&self) {
+        if let Ok(mut state) = self.state.lock()
+            && (state.last.is_some() || !state.history.is_empty())
+        {
+            state.last = None;
+            state.last_worker_projects.clear();
+            state.history.clear();
+            state.next_seq = state.next_seq.saturating_add(1);
+        }
+    }
+
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<StoredFleetEvent> {
         self.tx.subscribe()
@@ -109,10 +144,12 @@ impl FleetHub {
             return;
         };
         let deltas = match &state.last {
+            None if self.tx.receiver_count() > 0 => vec![FleetDelta::FullSnapshot],
             None => Vec::new(),
             Some(prev) => diff_snapshots(prev, &current, worker_projects),
         };
         state.last = Some(current);
+        state.last_worker_projects = worker_projects.clone();
         for delta in deltas {
             let seq = state.next_seq;
             state.next_seq = state.next_seq.saturating_add(1);

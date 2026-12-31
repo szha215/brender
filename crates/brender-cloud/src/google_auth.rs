@@ -14,16 +14,16 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
 use crate::hex::uri_encode;
-use crate::http::{build_client, read_json_bounded, read_text_bounded, validate_endpoint};
+use crate::http::{
+    read_json_bounded, read_text_bounded, shared_cloud_client, shared_metadata_client,
+    validate_endpoint,
+};
 use crate::ports::CloudError;
 
 pub const DEFAULT_METADATA_BASE: &str = "http://metadata.google.internal";
 pub const DEFAULT_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
 pub const DEFAULT_IAM_BASE: &str = "https://iamcredentials.googleapis.com";
 const CLOUD_PLATFORM_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
-const METADATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-const METADATA_TIMEOUT: Duration = Duration::from_secs(5);
-const AUTH_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(15);
 const RENEW_MARGIN_SECONDS: i64 = 120;
 const MAX_AUTH_RESPONSE_BYTES: usize = 256 * 1024;
@@ -116,8 +116,8 @@ impl GoogleAuth {
     ) -> Result<Self, CloudError> {
         validate_endpoint(metadata_base, true)?;
         validate_endpoint(iam_base, false)?;
-        let metadata_http = build_client(METADATA_CONNECT_TIMEOUT, METADATA_TIMEOUT)?;
-        let iam_http = build_client(AUTH_CONNECT_TIMEOUT, AUTH_TIMEOUT)?;
+        let metadata_http = shared_metadata_client()?;
+        let iam_http = shared_cloud_client()?;
         Ok(Self {
             inner: Arc::new(GoogleAuthInner {
                 source: CredentialSource::Metadata {
@@ -138,7 +138,7 @@ impl GoogleAuth {
         }
         validate_endpoint(&key.token_uri, false)?;
         let key_pair = parse_rsa_pem(key.private_key_pem.expose())?;
-        let http = build_client(AUTH_CONNECT_TIMEOUT, AUTH_TIMEOUT)?;
+        let http = shared_cloud_client()?;
         Ok(Self {
             inner: Arc::new(GoogleAuthInner {
                 source: CredentialSource::ServiceAccount {
@@ -429,6 +429,7 @@ async fn fetch_sa_access_token(
     .map_err(|_| CloudError::Auth("could not encode token request".into()))?;
     let resp = http
         .post(token_uri)
+        .timeout(AUTH_TIMEOUT)
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body(form)
         .send()
@@ -469,6 +470,7 @@ async fn fetch_sa_identity_token(
     .map_err(|_| CloudError::Auth("could not encode identity token request".into()))?;
     let resp = http
         .post(token_uri)
+        .timeout(AUTH_TIMEOUT)
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body(form)
         .send()
@@ -503,6 +505,7 @@ async fn sign_via_iam(
     };
     let resp = http
         .post(url)
+        .timeout(AUTH_TIMEOUT)
         .bearer_auth(access_token)
         .json(&req)
         .send()

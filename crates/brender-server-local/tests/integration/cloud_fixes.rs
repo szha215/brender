@@ -793,7 +793,7 @@ async fn spend_report_computes_paid_worker_phase_shares() -> TestResult {
             "projects"
         ),
         fields: brender_cloud::firestore::codec::encode_row(
-            &brender_cloud::firestore::records::row_of(&entry.into())?,
+            brender_cloud::firestore::records::row_of(&entry.into())?,
         )?,
     };
     harness
@@ -835,7 +835,7 @@ async fn insert_fs_record(
         "projects"
     );
     let fields = brender_cloud::firestore::codec::encode_row(
-        &brender_cloud::firestore::records::row_of(&rec)?,
+        brender_cloud::firestore::records::row_of(&rec)?,
     )?;
     harness.mock_state.fs_docs.lock().await.insert(
         name.clone(),
@@ -1309,5 +1309,601 @@ fn actual_report_rejects_malformed_per_usd_after_missing_rate_in_same_group() ->
         unread_res,
         Err(ServerError::StoreUnavailable(msg)) if msg.contains("per_usd")
     ));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cloud_tick_lists_providers_and_finds_workers_concurrently() -> TestResult {
+    let harness = setup_cloud_harness().await?;
+    let launched_at = UtcTime::now().checked_sub(Duration::from_secs(300))?;
+    seed_job_and_worker(
+        &harness.services,
+        "job-conc-l4",
+        "wrk-bbbbbbbbbbbbbbbbbbbb",
+        "l4",
+        launched_at,
+    )
+    .await?;
+    seed_job_and_worker(
+        &harness.services,
+        "job-conc-g5",
+        "wrk-cccccccccccccccccccc",
+        "g5",
+        launched_at,
+    )
+    .await?;
+    let list_gate = Arc::new(tokio::sync::Barrier::new(2));
+    *harness.l4_compute.list_barrier.lock().await = Some(Arc::clone(&list_gate));
+    *harness.g5_compute.list_barrier.lock().await = Some(list_gate);
+    let find_gate = Arc::new(tokio::sync::Barrier::new(2));
+    *harness.l4_compute.find_barrier.lock().await = Some(Arc::clone(&find_gate));
+    *harness.g5_compute.find_barrier.lock().await = Some(find_gate);
+    harness
+        .services
+        .blocking(|svc| driver::run_tick(&svc, false))
+        .await?;
+    let w1 = harness
+        .services
+        .blocking(|svc| svc.state.read_worker("wrk-bbbbbbbbbbbbbbbbbbbb"))
+        .await?
+        .ok_or("missing l4 worker")?;
+    let w2 = harness
+        .services
+        .blocking(|svc| svc.state.read_worker("wrk-cccccccccccccccccccc"))
+        .await?
+        .ok_or("missing g5 worker")?;
+    assert_eq!(w1.state, WorkerState::Abandoned);
+    assert_eq!(w2.state, WorkerState::Abandoned);
+    Ok(())
+}
+
+async fn seed_active_worker(
+    services: &Services,
+    job_id: &str,
+    worker_id: &str,
+    pool_id: &str,
+    exec_id: &str,
+    now: UtcTime,
+) -> TestResult {
+    seed_job_and_worker(services, job_id, worker_id, pool_id, now).await?;
+    let wid = worker_id.to_owned();
+    let eid = exec_id.to_owned();
+    services
+        .blocking(move |svc| {
+            let _ = svc
+                .state
+                .record_launch(&wid, LaunchResult::Accepted(eid), now)?;
+            let _ = svc.state.register_worker(
+                &wid,
+                Registration {
+                    start_token_hash: &hash_secret("start-sec"),
+                    worker_token_hash: SecretString::new(hash_secret("wrk-sec")),
+                    uptime_ms: Milliseconds::default(),
+                },
+                now,
+            )?;
+            Ok(())
+        })
+        .await?;
+    Ok(())
+}
+
+async fn assert_partial_unreadable_skip_then_background_flush(
+    harness: &CloudHarness,
+    now: UtcTime,
+) -> TestResult {
+    use brender_cloud::ports::ListError;
+    let partial_machine = Machine::new(MachineFields {
+        execution_id: "exec-unr-l4".into(),
+        worker_id: Some(WorkerId::try_from("wrk-dddddddddddddddddddd")?),
+        pool_id: "l4".into(),
+        state: MachineState::Running,
+        created_at: now,
+        started_at: Some(now),
+        ended_at: None,
+        provider_times: ProviderTimes::new(),
+    })?;
+    *harness.l4_compute.list_error.lock().await = Some(ListError::Partial {
+        machines: vec![partial_machine],
+        message: "partial slot failure".into(),
+    });
+    harness
+        .services
+        .blocking(|svc| driver::run_tick(&svc, true))
+        .await?;
+    assert!(harness.l4_compute.canceled.lock().await.is_empty());
+    harness
+        .services
+        .blocking(|svc| driver::run_tick(&svc, false))
+        .await?;
+    assert!(
+        harness
+            .l4_compute
+            .canceled
+            .lock()
+            .await
+            .contains(&"exec-unr-l4".to_owned())
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_request_tick_skips_unreadable_provider_cancels_for_could_not_look_and_partial()
+-> TestResult {
+    use brender_cloud::ports::ListError;
+    let harness = setup_cloud_harness().await?;
+    let now = harness.services.now();
+    seed_active_worker(
+        &harness.services,
+        "job-unr-l4",
+        "wrk-dddddddddddddddddddd",
+        "l4",
+        "exec-unr-l4",
+        now,
+    )
+    .await?;
+    seed_active_worker(
+        &harness.services,
+        "job-ok-g5",
+        "wrk-eeeeeeeeeeeeeeeeeeee",
+        "g5",
+        "exec-ok-g5",
+        now,
+    )
+    .await?;
+    harness
+        .services
+        .blocking(|svc| {
+            let _ = svc.state.set_paused(true, true)?;
+            Ok(())
+        })
+        .await?;
+    *harness.l4_compute.list_error.lock().await =
+        Some(ListError::CouldNotLook("provider hung".into()));
+    harness
+        .services
+        .blocking(|svc| driver::run_tick(&svc, true))
+        .await?;
+    assert!(
+        harness
+            .g5_compute
+            .canceled
+            .lock()
+            .await
+            .contains(&"exec-ok-g5".to_owned())
+    );
+    assert!(harness.l4_compute.canceled.lock().await.is_empty());
+    assert_partial_unreadable_skip_then_background_flush(&harness, now).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cloud_tick_skips_late_cancels_when_end_tick_fails() -> TestResult {
+    let harness = setup_cloud_harness_with_retry(Some((
+        Duration::from_millis(60),
+        Duration::from_millis(10),
+        Duration::from_millis(20),
+    )))
+    .await?;
+    let now = harness.services.now();
+    seed_active_worker(
+        &harness.services,
+        "job-endfail",
+        "wrk-ffffffffffffffffffff",
+        "l4",
+        "exec-endfail",
+        now,
+    )
+    .await?;
+    harness
+        .services
+        .blocking(|svc| {
+            let _ = svc.state.set_paused(true, true)?;
+            Ok(())
+        })
+        .await?;
+    *harness.mock_state.commit_fault.lock().await = Some(CommitFault::FailEndTickAlways);
+    let res = harness
+        .services
+        .blocking(|svc| driver::run_tick(&svc, false))
+        .await;
+    assert!(matches!(res, Err(ServerError::StoreUnavailable(_))));
+    assert!(harness.l4_compute.canceled.lock().await.is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gcs_chunk_plan_checks_concurrently_preserves_order_and_fails_closed() -> TestResult {
+    let harness = setup_cloud_harness().await?;
+    let mut chunk_refs = Vec::new();
+    let mut expected_missing = Vec::new();
+    for idx in 0..12u8 {
+        let data = vec![idx; 64];
+        let sha = brender_server_local::localfs::hex_lower(&Sha256::digest(&data));
+        if idx % 3 == 0 {
+            harness
+                .mock_state
+                .gcs_objects
+                .lock()
+                .await
+                .insert(format!("chunks/proj-a/{sha}"), (data, "1".into()));
+        } else {
+            expected_missing.push(sha.clone());
+        }
+        chunk_refs.push(json!({"sha256": sha, "size": 64}));
+    }
+    let gate = Arc::new(tokio::sync::Barrier::new(12));
+    *harness.mock_state.gcs_stat_barrier.lock().await = Some(gate);
+    let client = test_http_client()?;
+    let body = json!({
+        "sha256": "e".repeat(64),
+        "size": 12 * 64,
+        "chunks": chunk_refs,
+    });
+    let resp = client
+        .post(format!("{}/v1/scenes/chunks/plan", harness.app_url))
+        .bearer_auth(&harness.proj_tok)
+        .json(&body)
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let plan: Value = resp.json().await?;
+    let missing: Vec<String> = plan
+        .get("missing")
+        .and_then(Value::as_array)
+        .ok_or("missing array")?
+        .iter()
+        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+        .collect();
+    assert_eq!(missing, expected_missing);
+
+    *harness.mock_state.gcs_stat_barrier.lock().await = None;
+    let failing = expected_missing.first().ok_or("missing entry")?;
+    *harness.mock_state.gcs_stat_fail_key.lock().await = Some(format!("chunks/proj-a/{failing}"));
+    let fail_resp = client
+        .post(format!("{}/v1/scenes/chunks/plan", harness.app_url))
+        .bearer_auth(&harness.proj_tok)
+        .json(&body)
+        .send()
+        .await?;
+    assert_eq!(fail_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    Ok(())
+}
+
+async fn assert_idle_tick_firestore_budget(
+    harness: &CloudHarness,
+    client: &reqwest::Client,
+) -> TestResult {
+    use std::sync::atomic::Ordering as AtomicOrdering;
+    let b1 = harness
+        .mock_state
+        .fs_begin_calls
+        .load(AtomicOrdering::SeqCst);
+    let q1 = harness
+        .mock_state
+        .fs_query_calls
+        .load(AtomicOrdering::SeqCst);
+    let c1 = harness
+        .mock_state
+        .fs_commit_calls
+        .load(AtomicOrdering::SeqCst);
+    let tick_jwt = sign_oidc_jwt(
+        &harness.rsa,
+        "tick@example.test",
+        "https://api.example.test",
+    )?;
+    let tick_resp = client
+        .post(format!("{}/internal/tick", harness.app_url))
+        .bearer_auth(&tick_jwt)
+        .send()
+        .await?;
+    assert_eq!(tick_resp.status(), StatusCode::OK);
+    assert_eq!(
+        harness
+            .mock_state
+            .fs_begin_calls
+            .load(AtomicOrdering::SeqCst)
+            - b1,
+        3
+    );
+    assert_eq!(
+        harness
+            .mock_state
+            .fs_query_calls
+            .load(AtomicOrdering::SeqCst)
+            - q1,
+        2
+    );
+    assert_eq!(
+        harness
+            .mock_state
+            .fs_commit_calls
+            .load(AtomicOrdering::SeqCst)
+            - c1,
+        2
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pools_view_uses_single_batch_get_and_idle_tick_skips_redundant_snapshots() -> TestResult {
+    use std::sync::atomic::Ordering as AtomicOrdering;
+    let harness = setup_cloud_harness().await?;
+    harness
+        .services
+        .blocking(|svc| {
+            let _ = svc
+                .state
+                .set_pool_order("proj-a", vec!["g5".into(), "l4".into()])?;
+            Ok(())
+        })
+        .await?;
+    let client = test_http_client()?;
+    let b0 = harness
+        .mock_state
+        .fs_begin_calls
+        .load(AtomicOrdering::SeqCst);
+    let g0 = harness
+        .mock_state
+        .fs_batch_get_calls
+        .load(AtomicOrdering::SeqCst);
+    let q0 = harness
+        .mock_state
+        .fs_query_calls
+        .load(AtomicOrdering::SeqCst);
+    let resp = client
+        .get(format!("{}/v1/pools", harness.app_url))
+        .bearer_auth(&harness.proj_tok)
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let pools_json: Value = resp.json().await?;
+    assert_eq!(
+        pools_json.get("default_pool_order"),
+        Some(&json!(["g5", "l4"]))
+    );
+    assert_eq!(
+        harness
+            .mock_state
+            .fs_begin_calls
+            .load(AtomicOrdering::SeqCst)
+            - b0,
+        0
+    );
+    assert_eq!(
+        harness
+            .mock_state
+            .fs_query_calls
+            .load(AtomicOrdering::SeqCst)
+            - q0,
+        0
+    );
+    assert_eq!(
+        harness
+            .mock_state
+            .fs_batch_get_calls
+            .load(AtomicOrdering::SeqCst)
+            - g0,
+        2
+    );
+    assert_idle_tick_firestore_budget(&harness, &client).await
+}
+
+#[tokio::test]
+async fn brender_api_binary_boots_from_env_serves_health_and_exits_on_sigterm() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = probe.local_addr()?.port();
+    drop(probe);
+    let sqlite = tmp.path().join("state.sqlite3");
+    let blobs = tmp.path().join("blobs");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_brender-api"))
+        .arg("--new")
+        .env("PORT", port.to_string())
+        .env("BRENDER_SERVER_PUBLIC_URL", format!("http://127.0.0.1:{port}"))
+        .env("BRENDER_SERVER_STATE_BACKEND", "sqlite")
+        .env("BRENDER_SERVER_BLOB_BACKEND", "localfs")
+        .env("BRENDER_SERVER_SQLITE_PATH", &sqlite)
+        .env("BRENDER_SERVER_BLOB_FOLDER", &blobs)
+        .env("BRENDER_SERVER_FIRST_ADMIN_KEY_ID", "abcdefgh2345")
+        .env("BRENDER_SERVER_FIRST_ADMIN_KEY_HASH", hash_secret(&"a".repeat(64)))
+        .env("BRENDER_SERVER_POOLS", r#"[{"pool_id":"mac-1","backend":"metal","region":"local","gpu":"metal","cpu":4,"memory_gib":16,"max_workers":1,"enabled":true}]"#)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let client = test_http_client()?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut healthy = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(resp) = client
+            .get(format!("http://127.0.0.1:{port}/v1/health"))
+            .send()
+            .await
+            && resp.status() == StatusCode::OK
+        {
+            healthy = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(healthy);
+    if let Ok(raw) = i32::try_from(child.id())
+        && let Some(rpid) = rustix::process::Pid::from_raw(raw)
+    {
+        let _ = rustix::process::kill_process(rpid, rustix::process::Signal::TERM);
+    }
+    let status = tokio::task::spawn_blocking(move || child.wait()).await??;
+    assert!(status.success());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_request_tick_partial_pool_mid_inspection_store_error_flushes_zero_cancels() -> TestResult
+{
+    use brender_cloud::ports::ListError;
+    let harness = setup_cloud_harness_with_retry(Some((
+        Duration::from_millis(60),
+        Duration::from_millis(10),
+        Duration::from_millis(20),
+    )))
+    .await?;
+    let old = UtcTime::now().checked_sub(Duration::from_secs(600))?;
+    let aged_unknown = Machine::new(MachineFields {
+        execution_id: "exec-partial-aged".into(),
+        worker_id: None,
+        pool_id: "l4".into(),
+        state: MachineState::Running,
+        created_at: old,
+        started_at: Some(old),
+        ended_at: None,
+        provider_times: ProviderTimes::new(),
+    })?;
+    let failing_lookup = Machine::new(MachineFields {
+        execution_id: "exec-partial-read-fail".into(),
+        worker_id: Some(WorkerId::try_from("wrk-22222222222222222222")?),
+        pool_id: "l4".into(),
+        state: MachineState::Running,
+        created_at: old,
+        started_at: Some(old),
+        ended_at: None,
+        provider_times: ProviderTimes::new(),
+    })?;
+    *harness.l4_compute.list_error.lock().await = Some(ListError::Partial {
+        machines: vec![aged_unknown, failing_lookup],
+        message: "partial slot failure".into(),
+    });
+    *harness.mock_state.fs_batch_get_fail_doc.lock().await =
+        Some("Worker:wrk-22222222222222222222".into());
+    let res = harness
+        .services
+        .blocking(|svc| driver::run_tick(&svc, true))
+        .await;
+    assert!(matches!(res, Err(ServerError::StoreUnavailable(_))));
+    assert!(harness.l4_compute.canceled.lock().await.is_empty());
+    Ok(())
+}
+
+#[test]
+fn fleet_hub_cold_connect_emits_full_snapshot_on_concurrent_publish() -> TestResult {
+    use brender_protocol::client::fleet::FleetSnapshot;
+    use brender_server_local::bell::{FleetDelta, FleetHub};
+    let hub = FleetHub::default();
+    let mut rx = hub.subscribe();
+    let snap1 = FleetSnapshot {
+        observed_at: UtcTime::now(),
+        paused: false,
+        hosts: Vec::new(),
+        workers: Vec::new(),
+    };
+    hub.publish(snap1.clone(), &BTreeMap::new());
+    let first = rx.try_recv()?;
+    assert_eq!(first.seq, 1);
+    assert!(matches!(first.delta, FleetDelta::FullSnapshot));
+
+    let snap2 = FleetSnapshot {
+        paused: true,
+        ..snap1
+    };
+    hub.publish(snap2, &BTreeMap::new());
+    let second = rx.try_recv()?;
+    assert_eq!(second.seq, 2);
+    assert!(matches!(second.delta, FleetDelta::FullSnapshot));
+    Ok(())
+}
+
+#[test]
+fn fleet_hub_concurrent_cold_seed_returns_authoritative_baseline() -> TestResult {
+    use brender_protocol::client::fleet::FleetSnapshot;
+    use brender_server_local::bell::{FleetDelta, FleetHub};
+    let hub = FleetHub::default();
+    let mut rx_a = hub.subscribe();
+    let mut rx_b = hub.subscribe();
+
+    let running = FleetSnapshot {
+        observed_at: UtcTime::now(),
+        paused: false,
+        hosts: Vec::new(),
+        workers: Vec::new(),
+    };
+    let paused = FleetSnapshot {
+        paused: true,
+        ..running.clone()
+    };
+
+    let (b_snap, _) = hub.seed_baseline(paused, BTreeMap::new());
+    assert!(b_snap.paused);
+
+    let (a_snap, _) = hub.seed_baseline(running.clone(), BTreeMap::new());
+    assert!(a_snap.paused);
+
+    hub.publish(running, &BTreeMap::new());
+    assert!(matches!(rx_a.try_recv()?.delta, FleetDelta::FullSnapshot));
+    assert!(matches!(rx_b.try_recv()?.delta, FleetDelta::FullSnapshot));
+    Ok(())
+}
+
+#[tokio::test]
+async fn fleet_snapshot_and_seed_reprojects_existing_baseline_for_project_subscriber() -> TestResult
+{
+    use brender_protocol::client::fleet::{FleetSnapshot, WorkerActivity, WorkerActivityState};
+    let harness = setup_cloud_harness().await?;
+    let now = UtcTime::now();
+    let w_a = WorkerActivity {
+        worker_id: WorkerId::try_from("wrk-aaaaaaaaaaaaaaaaaaaa")?,
+        pool: "l4".parse()?,
+        host_id: None,
+        state: WorkerActivityState::Idle,
+        work: None,
+        started_at: now,
+        heartbeat_at: Some(now),
+    };
+    let w_b = WorkerActivity {
+        worker_id: WorkerId::try_from("wrk-bbbbbbbbbbbbbbbbbbbb")?,
+        ..w_a.clone()
+    };
+    let baseline = FleetSnapshot {
+        observed_at: now,
+        paused: true,
+        hosts: Vec::new(),
+        workers: vec![w_a, w_b],
+    };
+    let projects = BTreeMap::from([
+        ("wrk-aaaaaaaaaaaaaaaaaaaa".to_owned(), "proj-a".to_owned()),
+        ("wrk-bbbbbbbbbbbbbbbbbbbb".to_owned(), "proj-b".to_owned()),
+    ]);
+    let _ = harness.services.fleet.seed_baseline(baseline, projects);
+
+    let projected = harness
+        .services
+        .blocking(|svc| svc.fleet_snapshot_and_seed(Some("proj-a")))
+        .await?;
+    assert!(projected.paused);
+    assert_eq!(projected.workers.len(), 1);
+    assert_eq!(
+        projected.workers.first().map(|w| w.worker_id.as_ref()),
+        Some("wrk-aaaaaaaaaaaaaaaaaaaa")
+    );
+    Ok(())
+}
+
+#[test]
+fn brender_api_usage_exit_code_3_rejects_duplicate_settings_and_redacts_stderr() -> TestResult {
+    let bin = env!("CARGO_BIN_EXE_brender-api");
+    let missing = std::process::Command::new(bin).env_clear().output()?;
+    assert_eq!(missing.status.code(), Some(3));
+
+    let dup = std::process::Command::new(bin)
+        .env_clear()
+        .args(["--settings", "a.toml", "--settings", "b.toml"])
+        .output()?;
+    assert_eq!(dup.status.code(), Some(3));
+
+    let secret = format!("brw_wrk-aaaaaaaaaaaaaaaaaaaa_{}", "z".repeat(64));
+    let bad = std::process::Command::new(bin)
+        .env_clear()
+        .arg(format!("--unexpected={secret}"))
+        .output()?;
+    assert_eq!(bad.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(!stderr.contains(&"z".repeat(64)));
     Ok(())
 }

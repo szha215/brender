@@ -13,7 +13,7 @@ use brender_protocol::{
     types::Sha256 as SceneHash,
     wire::{ErrorAnswer, SignedUpload},
 };
-use futures_util::{TryStreamExt, future::try_join_all};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use md5::{Digest, Md5};
 use reqwest::{
     Body, Method, StatusCode,
@@ -24,7 +24,6 @@ use tempfile::NamedTempFile;
 use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncSeekExt},
-    sync::Semaphore,
     task::spawn_blocking,
     time::Instant,
 };
@@ -42,7 +41,7 @@ const CHUNKED_UPLOAD_MIN_BYTES: u64 = 65_536;
 const CDC_MIN_BYTES: usize = 32 * 1024;
 const CDC_AVG_BYTES: usize = 128 * 1024;
 const CDC_MAX_BYTES: usize = 512 * 1024;
-const CHUNK_UPLOAD_CONCURRENCY: usize = 4;
+const CHUNK_UPLOAD_CONCURRENCY: usize = 8;
 const ZSTD_LEVEL: i32 = 3;
 
 #[derive(Clone)]
@@ -277,19 +276,11 @@ impl BrenderApi {
                 to_upload.push((*entry).clone());
             }
         }
-        let slots = Semaphore::new(CHUNK_UPLOAD_CONCURRENCY);
-        let uploads = to_upload.into_iter().map(|span| {
-            let slots = &slots;
-            let file_path = path.to_owned();
-            async move {
-                let _permit = slots
-                    .acquire()
-                    .await
-                    .map_err(|_| ClientError::Unavailable)?;
-                self.upload_one_chunk(file_path, span).await
-            }
-        });
-        try_join_all(uploads).await?;
+        stream::iter(to_upload)
+            .map(|span| self.upload_one_chunk(path.to_owned(), span))
+            .buffer_unordered(CHUNK_UPLOAD_CONCURRENCY)
+            .try_collect::<Vec<()>>()
+            .await?;
         let commit = SceneChunkCommitRequest {
             sha256: scan.upload.sha256.clone(),
             size: scan.upload.size,
