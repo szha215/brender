@@ -1,0 +1,15 @@
+# Only what the worker image build requires.
+*
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!.cargo
+!crates
+!xtask
+!runtime/blender/LICENSE
+!runtime/blender/start.py
+!runtime/blender/brender_runner
+!runtime/blender/optix
+**/__pycache__
+**/*.pyc
+**/*.rs.bk

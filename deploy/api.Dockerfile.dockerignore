@@ -1,0 +1,9 @@
+# Only what the API image build requires.
+*
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!.cargo
+!crates
+!xtask
+**/*.rs.bk

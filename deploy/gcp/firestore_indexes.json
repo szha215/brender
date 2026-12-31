@@ -1,0 +1,35 @@
+{
+  "collection": "records",
+  "indexes": [
+    [
+      {"field": "kind", "order": "ASCENDING"},
+      {"field": "position", "order": "DESCENDING"},
+      {"field": "key", "order": "DESCENDING"}
+    ],
+    [
+      {"field": "kind", "order": "ASCENDING"},
+      {"field": "project", "order": "ASCENDING"},
+      {"field": "position", "order": "DESCENDING"},
+      {"field": "key", "order": "DESCENDING"}
+    ],
+    [
+      {"field": "kind", "order": "ASCENDING"},
+      {"field": "owner", "order": "ASCENDING"},
+      {"field": "position", "order": "ASCENDING"}
+    ],
+    [
+      {"field": "kind", "order": "ASCENDING"},
+      {"field": "position", "order": "DESCENDING"},
+      {"field": "key", "order": "DESCENDING"},
+      {"field": "day", "order": "DESCENDING"}
+    ],
+    [
+      {"field": "kind", "order": "ASCENDING"},
+      {"field": "project", "order": "ASCENDING"},
+      {"field": "position", "order": "DESCENDING"},
+      {"field": "key", "order": "DESCENDING"},
+      {"field": "day", "order": "DESCENDING"}
+    ]
+  ],
+  "not_indexed": ["body"]
+}

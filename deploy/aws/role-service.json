@@ -1,0 +1,128 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "Look",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:DescribeImages",
+        "ec2:DescribeInstances"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "ec2:Region": "REGION"
+        }
+      }
+    },
+    {
+      "Sid": "StartMachineWithOurTag",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": "arn:aws:ec2:REGION:ACCOUNT_ID:instance/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/brender-deployment": "DEPLOYMENT_NAME",
+          "ec2:InstanceType": [
+            "MACHINE_TYPE"
+          ],
+          "ec2:MetadataHttpTokens": "required"
+        },
+        "NumericLessThanEquals": {
+          "ec2:MetadataHttpPutResponseHopLimit": "1"
+        },
+        "ForAllValues:StringEquals": {
+          "aws:TagKeys": [
+            "brender-deployment",
+            "brender-pool",
+            "brender-worker"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "MakeItsDiskWithOurTag",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": "arn:aws:ec2:REGION:ACCOUNT_ID:volume/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/brender-deployment": "DEPLOYMENT_NAME"
+        },
+        "ForAllValues:StringEquals": {
+          "aws:TagKeys": [
+            "brender-deployment",
+            "brender-pool",
+            "brender-worker"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "StartFromOurImages",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": "arn:aws:ec2:REGION::image/*",
+      "Condition": {
+        "StringEquals": {
+          "ec2:ResourceTag/brender-deployment": "DEPLOYMENT_NAME",
+          "ec2:Owner": "ACCOUNT_ID"
+        }
+      }
+    },
+    {
+      "Sid": "InOurSubnet",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": "arn:aws:ec2:REGION:ACCOUNT_ID:network-interface/*",
+      "Condition": {
+        "ArnEquals": {
+          "ec2:Subnet": [
+            "arn:aws:ec2:REGION:ACCOUNT_ID:subnet/SUBNET_ID"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "IntoOurNetwork",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": [
+        "arn:aws:ec2:REGION:ACCOUNT_ID:subnet/SUBNET_ID",
+        "arn:aws:ec2:REGION:ACCOUNT_ID:security-group/SECURITY_GROUP_ID"
+      ]
+    },
+    {
+      "Sid": "TagOnlyAtTheStart",
+      "Effect": "Allow",
+      "Action": "ec2:CreateTags",
+      "Resource": [
+        "arn:aws:ec2:REGION:ACCOUNT_ID:instance/*",
+        "arn:aws:ec2:REGION:ACCOUNT_ID:volume/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "ec2:CreateAction": "RunInstances"
+        },
+        "ForAllValues:StringEquals": {
+          "aws:TagKeys": [
+            "brender-deployment",
+            "brender-pool",
+            "brender-worker"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "EndOnlyOurs",
+      "Effect": "Allow",
+      "Action": "ec2:TerminateInstances",
+      "Resource": "arn:aws:ec2:REGION:ACCOUNT_ID:instance/*",
+      "Condition": {
+        "StringEquals": {
+          "ec2:ResourceTag/brender-deployment": "DEPLOYMENT_NAME"
+        }
+      }
+    }
+  ]
+}

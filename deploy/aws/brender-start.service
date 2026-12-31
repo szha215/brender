@@ -1,0 +1,16 @@
+[Unit]
+Description=One brender worker, then power off
+# Power off even if the script is killed or fails to start.
+SuccessAction=poweroff-force
+FailureAction=poweroff-force
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/brender-start
+# Ensure kernel power-off runs after any termination.
+ExecStopPost=/usr/local/sbin/brender-start off
+# Fallback upper bound if both transient systemd timers fail.
+TimeoutStartSec=12h
+
+[Install]
+WantedBy=multi-user.target

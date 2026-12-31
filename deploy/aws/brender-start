@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Single-use EC2 worker boot script: arm a hard power-off timer, read the four user-data lines
+# over IMDSv2, run the preloaded brender worker container once, and power off (which terminates
+# the instance). Secret and identity user-data values (BRENDER_WORKER_ID, BRENDER_START_TOKEN,
+# BRENDER_API_URL) never enter stdout, the console, or process arguments; only the numeric
+# BRENDER_HARD_STOP_SECONDS duration is passed to systemd-run.
+#
+# `brender-start off` is invoked by timers and systemd units; `brender-start firewall` is tested
+# during AMI construction by build.sh.
+# BRENDER_METADATA, BRENDER_CONSOLE, BRENDER_STATE, BRENDER_SYSRQ, and BRENDER_DRAIN are test hooks.
+set -euo pipefail
+
+metadata=${BRENDER_METADATA:-http://169.254.169.254}
+console=${BRENDER_CONSOLE:-/dev/console}
+state=${BRENDER_STATE:-/var/lib/brender}
+sysrq=${BRENDER_SYSRQ:-/proc/sysrq-trigger}
+resolver=169.254.169.253 # AWS VPC DNS resolver present in every subnet.
+
+say() { # Log milestone with kernel uptime seconds.
+  local up _
+  read -r up _ </proc/uptime
+  echo "brender: $1 $up" >>"$console" || true
+}
+
+# Power off through sysrq so a hung disk cannot keep a paid GPU instance running.
+off() {
+  say "machine off"
+  read -r -t "${BRENDER_DRAIN:-2}" <> <(:) || true # Let the console flush without touching disk.
+  echo o >"$sysrq" || systemctl poweroff --force --force
+}
+
+# Allow the worker container to reach public internet endpoints and VPC DNS only.
+firewall() {
+  local range protocol
+  local rule=(iptables --wait --insert DOCKER-USER --in-interface docker0 --destination)
+  iptables --wait --insert INPUT --in-interface docker0 --jump DROP # Block access to the host itself.
+  for range in 10.0.0.0/8 100.64.0.0/10 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16; do
+    "${rule[@]}" "$range" --jump DROP
+  done
+  for protocol in udp tcp; do # Inserted at top of chain so DNS queries bypass the link-local drop.
+    "${rule[@]}" "$resolver" --protocol "$protocol" --dport 53 --jump RETURN
+  done
+}
+
+case ${1-} in
+  off) off; exit ;;
+  firewall) firewall; exit ;;
+esac
+
+self=$(realpath "$0")
+timer() { # NAME WHEN: independent systemd transient timer that fires even if this script hangs.
+  systemd-run --quiet --unit="$1" "$2" --timer-property=AccuracySec=1s "$self" off
+}
+
+# Every exit path powers off the instance.
+trap off EXIT
+# First safety timer before network, metadata, driver, or Docker startup can hang.
+timer brender-first-stop --on-boot=900s
+say "service started"
+mkdir -p "$state"
+mkdir "$state/ran" # Enforce single execution across accidental reboots.
+
+# Require IMDSv2 session token. Retry while instance networking finishes coming up.
+ask() { curl --silent --fail --connect-timeout 2 --max-time 5 "$@"; }
+session=
+for _ in {1..60}; do
+  session=$(ask --request PUT --header 'X-aws-ec2-metadata-token-ttl-seconds: 60' \
+    "$metadata/latest/api/token") && break
+  sleep 1
+done
+data=$(printf 'X-aws-ec2-metadata-token: %s\n' "$session" |
+  ask --header @- "$metadata/latest/user-data")
+
+value="[^[:space:]\"']+"
+lines="^BRENDER_WORKER_ID=($value)"$'\n'"BRENDER_START_TOKEN=($value)"$'\n'
+lines+="BRENDER_API_URL=(https://$value)"$'\n'"BRENDER_HARD_STOP_SECONDS=([1-9][0-9]{0,5})$"
+if ! [[ $data =~ $lines ]]; then
+  echo "brender: the user data is not the four lines" >>"$console"
+  exit 1
+fi
+export BRENDER_WORKER_ID=${BASH_REMATCH[1]} BRENDER_START_TOKEN=${BASH_REMATCH[2]}
+export BRENDER_API_URL=${BASH_REMATCH[3]}
+seconds=${BASH_REMATCH[4]}
+unset data
+
+systemctl start docker
+ready=
+for _ in {1..60}; do
+  # Keep NVIDIA driver resident so Blender initializes OptiX promptly.
+  if nvidia-smi --persistence-mode=1 >/dev/null 2>&1; then
+    ready=yes
+    break
+  fi
+  sleep 1
+done
+[[ -n $ready ]]
+say "driver ready"
+firewall
+
+# Pass environment variables by name only so secrets never appear in argv / ps output.
+# Bind-mount the host OptiX denoiser binary read-only because --gpus omits it.
+# Reserve 1 GiB of host RAM for systemd timers and reliable shutdown.
+read -r _ total _ </proc/meminfo # First line is MemTotal in KiB.
+optix=/usr/share/nvidia/nvoptix.bin
+container=$(docker create --pull never --log-driver none --network bridge --dns "$resolver" \
+  --gpus all --env NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics \
+  --mount "type=bind,source=$optix,target=$optix,readonly" \
+  --security-opt no-new-privileges --cap-drop ALL \
+  --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add KILL --cap-add SETGID --cap-add SETUID \
+  --pids-limit 4096 --memory "$((total - 1048576))k" \
+  --env BRENDER_WORKER_ID --env BRENDER_START_TOKEN --env BRENDER_API_URL \
+  brender-worker:inside)
+
+docker start "$container" >/dev/null
+# Arm the worker lifetime hard-stop timer once the container is running, then disarm startup timer.
+timer brender-hard-stop "--on-active=${seconds}s"
+systemctl stop brender-first-stop.timer
+unset BRENDER_START_TOKEN
+say "container started"
+code=$(docker wait "$container")
+echo "brender: the worker ended with $code" >>"$console" || true

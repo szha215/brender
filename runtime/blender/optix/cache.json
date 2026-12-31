@@ -1,0 +1,10 @@
+{
+  "sha256": "178bc7636934ded5f4b31802f14348b6e477a3b9caa509a6cf401f236f6e8a56",
+  "size": 116391936,
+  "blender_version": "5.3.1",
+  "driver": "580.196.07",
+  "gpu_kinds": [
+    "l4",
+    "pro6000"
+  ]
+}

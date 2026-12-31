@@ -1,0 +1,19 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "accounts.google.com"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "accounts.google.com:sub": "GOOGLE_ACCOUNT_NUMBER",
+          "accounts.google.com:aud": "GOOGLE_ACCOUNT_NUMBER",
+          "accounts.google.com:oaud": "brender-aws"
+        }
+      }
+    }
+  ]
+}
