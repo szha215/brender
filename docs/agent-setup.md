@@ -78,7 +78,9 @@ mkdir -p "$HOME/.config/brender"
 chmod 700 "$HOME/.config/brender"
 chmod 600 "$HOME/.config/brender/api.key"
 
-brender init   --api-url https://render.example.org   --key-file "$HOME/.config/brender/api.key"
+brender init \
+  --api-url https://render.example.org \
+  --key-file "$HOME/.config/brender/api.key"
 ```
 
 `brender init` writes `~/.config/brender/brender.toml` (or
@@ -101,7 +103,9 @@ In a second terminal, run the printed `brender host run --pool mac-1` command
 binary or from the repository root, or pass `--runner <PATH>`):
 
 ```sh
-BRENDER_API_URL=http://127.0.0.1:8680 BRENDER_API_KEY_FILE=<PATH_TO_HOST_KEY>   brender host run --pool mac-1
+BRENDER_API_URL=http://127.0.0.1:8680 \
+BRENDER_API_KEY_FILE=<PATH_TO_HOST_KEY> \
+  brender host run --pool mac-1
 ```
 
 Then run `brender init --api-url http://127.0.0.1:8680 --key-file <PATH_TO_CLIENT_KEY>`
@@ -130,7 +134,7 @@ final = "pro6000"
 
 Add `brender mcp` to your AI client's MCP configuration. If the MCP client does
 not inherit your shell `PATH`, use the absolute binary path (for example
-`/Users/<you>/.local/bin/brender` or `$PWD/target/release/brender`):
+`/Users/<you>/.local/opt/brender/brender` or `$PWD/target/release/brender`):
 
 ```json
 {
