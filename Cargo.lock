@@ -173,6 +173,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "brender-cloud"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "axum",
+ "base64",
+ "brender-core",
+ "brender-protocol",
+ "bytes",
+ "form_urlencoded",
+ "futures-util",
+ "jiff",
+ "md-5",
+ "regex-lite",
+ "reqwest",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "url",
+ "zstd-native",
+]
+
+[[package]]
 name = "brender-core"
 version = "0.1.0"
 dependencies = [
