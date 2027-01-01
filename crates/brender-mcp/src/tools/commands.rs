@@ -27,13 +27,33 @@ const PREVIEW_SAMPLES: i64 = 8;
 const SUBMIT_WAIT_SECONDS: i64 = 10;
 const MAX_SAMPLES: i64 = 65_536;
 
-#[derive(Clone, Copy, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, JsonSchema)]
+#[schemars(rename_all = "snake_case")]
 enum PreviewFormat {
     Png,
-    #[serde(alias = "jpeg")]
     Jpg,
     Webp,
+}
+
+#[derive(Clone, Copy)]
+enum RequestedPreviewFormat {
+    Supported(PreviewFormat),
+    Exr,
+}
+
+fn deserialize_preview_format<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<RequestedPreviewFormat>, D::Error> {
+    let Some(raw) = Option::<String>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    match raw.as_str() {
+        "png" => Ok(Some(RequestedPreviewFormat::Supported(PreviewFormat::Png))),
+        "jpg" | "jpeg" => Ok(Some(RequestedPreviewFormat::Supported(PreviewFormat::Jpg))),
+        "webp" => Ok(Some(RequestedPreviewFormat::Supported(PreviewFormat::Webp))),
+        other if other.eq_ignore_ascii_case("exr") => Ok(Some(RequestedPreviewFormat::Exr)),
+        _ => Err(serde::de::Error::custom("expected png, jpg, or webp")),
+    }
 }
 
 impl From<PreviewFormat> for ImageFormat {
@@ -62,7 +82,9 @@ pub(super) struct Run {
     #[schemars(range(min = 0, max = MAX_SAMPLES))]
     samples: Option<i64>,
     camera: Option<Camera>,
-    format: Option<PreviewFormat>,
+    #[schemars(with = "Option<PreviewFormat>")]
+    #[serde(default, deserialize_with = "deserialize_preview_format")]
+    format: Option<RequestedPreviewFormat>,
     download_to: Option<PathBuf>,
     #[serde(default)]
     overwrite: bool,
@@ -238,6 +260,11 @@ impl Run {
     }
 
     fn preview(&mut self) -> Result<Option<PreviewSettingsIn>, &'static str> {
+        if matches!(self.format, Some(RequestedPreviewFormat::Exr)) {
+            return Err(
+                "exr is only supported for batch renders (use 'brender submit --format exr'); previews support png, jpg, or webp",
+            );
+        }
         if self.picture == Some(false) {
             if self.frame.is_some()
                 || self.frames.is_some()
@@ -267,6 +294,10 @@ impl Run {
             0 => None,
             n => Some(n.try_into()?),
         };
+        let format = match self.format {
+            Some(RequestedPreviewFormat::Supported(fmt)) => Some(ImageFormat::from(fmt)),
+            Some(RequestedPreviewFormat::Exr) | None => None,
+        };
         Ok(Some(PreviewSettingsIn {
             frames,
             render: RenderSettingsIn {
@@ -274,7 +305,7 @@ impl Run {
                 height,
                 samples,
                 camera: self.camera.take(),
-                format: self.format.map(ImageFormat::from),
+                format,
             },
         }))
     }

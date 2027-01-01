@@ -6,7 +6,7 @@ use std::{
     fs::{self, DirBuilder, File, Permissions},
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, PermissionsExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 pub(crate) fn private_dir(path: &Path) -> io::Result<()> {
@@ -75,6 +75,41 @@ pub fn set_locally_paused(dir: &Path, pool: &PoolId, paused: bool) -> Result<()>
 
 pub fn is_locally_paused(dir: &Path, pool: &PoolId) -> Result<bool> {
     Ok(dir.join(format!("paused-{pool}.flag")).try_exists()?)
+}
+
+pub fn validate_pause_file(path: &Path) -> Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err("pause file path cannot be empty".into());
+    }
+    let abs = std::path::absolute(path)?;
+    if abs.parent().is_none() {
+        return Err("pause file cannot be the filesystem root".into());
+    }
+    match fs::symlink_metadata(&abs) {
+        Ok(meta) if meta.is_file() => Ok(abs),
+        Ok(_) => Err("pause file must be a regular file, not a symlink or directory".into()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(abs),
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[must_use]
+pub fn is_pause_file_present(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => true,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Ok(_) => {
+            eprintln!("pause file is not a regular file; treating host as paused");
+            true
+        }
+        Err(err) => {
+            eprintln!(
+                "could not inspect pause file ({}); treating host as paused",
+                err.kind()
+            );
+            true
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]

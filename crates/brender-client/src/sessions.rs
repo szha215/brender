@@ -4,10 +4,10 @@ use brender_protocol::{
         SessionRequest,
     },
     types::{Count, OperationId, Positive, SessionId, WaitSeconds},
-    wire::CommandKind,
+    wire::{CommandKind, ImageFormat},
 };
 
-use crate::{BrenderApi, ClientError, Result, api::RequestKind};
+use crate::{BrenderApi, ClientError, Result, api::RequestKind, error::with_webp_hint};
 
 const COMMAND_PAGE_SIZE: usize = 20;
 
@@ -73,7 +73,14 @@ impl BrenderApi {
             .query(&[("wait_seconds", wait)])
             .query(&[("pictures", "inline")])
             .json(request);
-        let answer: CommandAnswer = self.call(post, RequestKind::Reconcile).await?;
+        let requested_webp = request
+            .preview
+            .as_ref()
+            .is_some_and(|preview| preview.render.format == Some(ImageFormat::Webp));
+        let answer: CommandAnswer = self
+            .call(post, RequestKind::Reconcile)
+            .await
+            .map_err(|error| with_webp_hint(error, requested_webp))?;
         if answer.command_id != request.command_id
             || answer.generation != request.generation
             || answer.kind != request.kind

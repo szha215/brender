@@ -36,7 +36,7 @@ pub async fn run(api: Result<BrenderApi>, mode: DoctorMode) -> Result {
         }
     }
     let mut report = Report::new(
-        json!({"ok":exit == Exit::Done, "checks":doctor.checks}),
+        json!({"ok": exit == Exit::Done, "checks": doctor.checks, "warnings": doctor.warnings}),
         text,
     );
     report.exit = exit;

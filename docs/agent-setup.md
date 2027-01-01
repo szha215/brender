@@ -45,16 +45,19 @@ export PATH="$HOME/.local/opt/brender:$PATH"
 ```
 
 Add `export PATH="$HOME/.local/opt/brender:$PATH"` to your shell profile and
-check the installed binary:
+check the installed binary (if upgrading from an older install, run
+`which -a brender` to confirm no stale binary shadows it earlier on `PATH`):
 
 ```sh
+which -a brender
 brender --version
 ```
 
 Keeping `brender` alongside the extracted `runtime/blender/` directory lets
 `brender host run` discover the bundled GPL-3.0-or-later Blender runner
-automatically (or pass `--runner "$HOME/.local/opt/brender/runtime/blender"` /
-`BRENDER_RUNNER_DIR`).
+automatically, including when invoked through a symlink such as
+`$HOME/.local/bin/brender -> $HOME/.local/opt/brender/brender` (or pass
+`--runner "$HOME/.local/opt/brender/runtime/blender"` / `BRENDER_RUNNER_DIR`).
 
 ### Option B: Build from source
 
@@ -85,7 +88,8 @@ brender init \
 
 `brender init` writes `~/.config/brender/brender.toml` (or
 `$XDG_CONFIG_HOME/brender/brender.toml`; set `BRENDER_CONFIG` to override) and
-prints a ready-to-paste MCP configuration snippet.
+prints a ready-to-paste MCP configuration snippet whose `command` is always the
+absolute path to the current `brender` binary.
 
 ### Mode B: Bootstrap a local Apple Silicon Metal server and host
 
@@ -130,11 +134,29 @@ final = "pro6000"
   specific pool with `--on mac-1` (CLI) or `pool="mac-1"` (MCP) when you want
   to forbid cloud fallback.
 
+To route different local workspaces to different API keys, servers, or presets,
+add `[[projects]]` rules to `~/.config/brender/brender.toml`:
+
+```toml
+[[projects]]
+dir = "~/work/studio-a"
+api_key_file = "studio-a.key"
+default_target = "mac-1"
+```
+
+- Rules match the longest canonical directory prefix of the process working
+  directory (evaluated once at startup for `brender mcp`).
+- Repo-local `.brender.toml` files are intentionally unsupported so untrusted
+  repositories cannot redirect credentials or cloud targets.
+- See [Client configuration](cli-reference.md#client-configuration) for origin
+  binding, target inheritance, and environment override precedence.
+
 ## 5. Register the MCP server
 
-Add `brender mcp` to your AI client's MCP configuration. If the MCP client does
-not inherit your shell `PATH`, use the absolute binary path (for example
-`/Users/<you>/.local/opt/brender/brender` or `$PWD/target/release/brender`):
+Add `brender mcp` to your AI client's MCP configuration. `brender init` always
+emits the absolute path to the current binary (for example
+`$HOME/.local/opt/brender/brender` or `$PWD/target/release/brender`) so MCP
+clients launch the exact binary even without your shell `PATH`:
 
 ```json
 {
@@ -159,12 +181,19 @@ client:
 
 | Tool | Purpose |
 | --- | --- |
-| `pool_info` | Discover available pools, configured presets, and default target |
-| `start_session` | Start an interactive Blender 5.3.x (>=5.3.1, <5.4.0) GPU session from a packed `.blend`, saved SHA-256, or `scene="blank"` |
-| `execute_blender_code` | Run Blender Python (`bpy`) inside the live session; returns optional Cycles previews (`format`: `webp`, `jpg`, `png`; `picture=false` to skip; `frames` for multi-frame checks; `download_to` + `overwrite` to save verified files to disk) |
-| `session_status` | Inspect active session state, generation, pool, and estimated spend |
+| `pool_info` | Discover available pools, configured presets, default target, server `worker_protocols`, and active `project_rule` |
+| `start_session` | Start an interactive Blender 5.3.x (>=5.3.1, <5.4.0) GPU session from a packed `.blend`, saved SHA-256, or `scene="blank"`; ends with a compact JSON status line |
+| `execute_blender_code` | Run Blender Python (`bpy`) inside the live session; returns optional Cycles previews (`format`: `png`, `jpg`, or `webp` on v4 servers; `exr` is batch-only via `brender submit --format exr`; `picture=false` to skip; `frames` for multi-frame checks; `download_to` + `overwrite` to save verified files atomically with mode `0600` on Unix) |
+| `session_status` | Inspect active session state, generation, pool, `worker_protocol`, and estimated spend (with a trailing compact JSON line) |
 | `save_session` | Persist a durable scene checkpoint and return its content-addressed SHA-256 |
 | `stop_session` | End the session and release the GPU |
+
+Both `start_session` and `session_status` (when given a `session_id`) end with
+a single-line compact JSON summary containing `session`, `pool`, `state`,
+`generation`, `worker_protocol`, timer/cost fields, and `commands_since_save`.
+When `download_to` writes a preview or saved `.blend` on Unix, it persists the
+file atomically with mode `0600`; run `chmod` if another local process or user
+needs read access.
 
 Recommended session discipline for agents:
 
@@ -188,16 +217,23 @@ brender submit <SAVED_SHA256> --frames 1-24 --format webp --on final --wait --to
 
 ## 7. Verification checklist
 
-Run these commands after installation to confirm everything is ready:
+Run these core commands after installation to confirm everything is ready:
 
 ```sh
 brender --version
 brender doctor --json
 brender pools
+brender session list
+```
+
+If your server enables fleet telemetry (`/v1/fleet`), you can optionally verify
+live host and worker status with:
+
+```sh
 brender ps
 ```
 
 Use `brender doctor --offline --json` to validate configuration files and key
 permissions without contacting a remote server. For full CLI commands, server
-administration, cloud deployment, and spend reconciliation, see
-[cli-reference.md](cli-reference.md).
+administration, cloud deployment, host pause automation, and spend
+reconciliation, see [cli-reference.md](cli-reference.md).

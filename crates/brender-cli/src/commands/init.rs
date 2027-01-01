@@ -21,27 +21,6 @@ fn blender() -> Option<String> {
         .and_then(|file| file.into_os_string().into_string().ok())
 }
 
-fn mcp_command() -> Result<String> {
-    if let Some(path) = env::var_os("PATH") {
-        for dir in env::split_paths(&path) {
-            let file = dir.join(format!("brender{}", env::consts::EXE_SUFFIX));
-            if let Ok(meta) = file.metadata()
-                && meta.is_file()
-            {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if meta.permissions().mode() & 0o111 == 0 {
-                        continue;
-                    }
-                }
-                return Ok("brender".into());
-            }
-        }
-    }
-    absolute(&env::current_exe()?)
-}
-
 fn origin(url: Option<String>) -> Result<String> {
     let url = url
         .or_else(|| {
@@ -97,7 +76,7 @@ pub fn run(init: Init, url: Option<String>, config: Option<String>) -> Result {
     let url = origin(url)?;
     let target = init.default_target.as_deref().unwrap_or("auto");
     let text = settings(&url, target, init.key_file.as_deref(), &dest)?;
-    let command = mcp_command()?;
+    let command = absolute(&env::current_exe()?)?;
     if init.dry_run && !init.force {
         match fs::symlink_metadata(&dest) {
             Ok(_) => return Err(ClientError::DestinationExists),

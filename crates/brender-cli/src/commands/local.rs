@@ -29,6 +29,7 @@ pub async fn host(
             blender_app,
             runner,
             keep_awake,
+            pause_file,
         } => {
             async {
                 let api = BrenderApi::new(load_config(path, url)?)?;
@@ -38,6 +39,7 @@ pub async fn host(
                     source_app: blender_app,
                     runner_dir: runner,
                     keep_awake,
+                    pause_file,
                 };
                 runner::run(&api, &config).await?;
                 Ok(None)

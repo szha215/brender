@@ -641,3 +641,21 @@ async fn assert_webp_download_to(rpc: &mut Rpc) -> Test {
     assert!(!wrong_ext.exists());
     Ok(())
 }
+
+#[tokio::test]
+async fn execute_rejects_exr_before_http_with_batch_guidance() -> Test {
+    let mut rpc = Rpc::open().await?;
+    for raw in ["exr", "EXR"] {
+        rpc.call(
+            "execute_blender_code",
+            json!({"session_id":SESSION,"format":raw}),
+        )
+        .await?;
+        let text = rpc.failure().await?;
+        assert_eq!(
+            text,
+            "exr is only supported for batch renders (use 'brender submit --format exr'); previews support png, jpg, or webp"
+        );
+    }
+    rpc.close().await
+}

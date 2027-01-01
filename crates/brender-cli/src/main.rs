@@ -125,7 +125,7 @@ async fn mcp(cli: Cli) -> Exit {
         diagnostic("brender mcp does not accept --json, --compact or --quiet");
         return Exit::Usage;
     }
-    let config = match load_config(cli.config.as_deref(), cli.api_url.as_deref()) {
+    let config = match load_client_config(cli.config.as_deref(), cli.api_url.as_deref()) {
         Ok(config) => config,
         Err(error) => {
             diagnostic(&format!("brender mcp: {error}"));
@@ -147,17 +147,35 @@ async fn mcp(cli: Cli) -> Exit {
 }
 
 fn load_config(path: Option<&str>, url: Option<&str>) -> Result<ClientConfig> {
+    validate_config_overrides(path, url)?;
+    ClientConfig::from_environment(|name| match name {
+        "BRENDER_CONFIG" if path.is_some() => path.map(str::to_owned),
+        "BRENDER_API_URL" if url.is_some() => url.map(str::to_owned),
+        _ => env::var(name).ok(),
+    })
+}
+
+fn load_client_config(path: Option<&str>, url: Option<&str>) -> Result<ClientConfig> {
+    validate_config_overrides(path, url)?;
+    let cwd = env::current_dir().ok();
+    ClientConfig::from_environment_in(
+        |name| match name {
+            "BRENDER_CONFIG" if path.is_some() => path.map(str::to_owned),
+            "BRENDER_API_URL" if url.is_some() => url.map(str::to_owned),
+            _ => env::var(name).ok(),
+        },
+        cwd.as_deref(),
+    )
+}
+
+fn validate_config_overrides(path: Option<&str>, url: Option<&str>) -> Result<()> {
     if path.is_some_and(|s| s.trim().is_empty()) {
         return Err(ClientError::from(ConfigProblem::ReadConfig));
     }
     if url.is_some_and(|s| s.trim().is_empty()) {
         return Err(ClientError::from(ConfigProblem::InvalidUrl));
     }
-    ClientConfig::from_environment(|name| match name {
-        "BRENDER_CONFIG" if path.is_some() => path.map(str::to_owned),
-        "BRENDER_API_URL" if url.is_some() => url.map(str::to_owned),
-        _ => env::var(name).ok(),
-    })
+    Ok(())
 }
 
 async fn run(
@@ -167,8 +185,12 @@ async fn run(
     url: Option<String>,
 ) -> Result<Option<Report>> {
     let connect = || {
-        let config = load_config(path.as_deref(), url.as_deref())?;
+        let config = load_client_config(path.as_deref(), url.as_deref())?;
         Ok((BrenderApi::new(config.clone())?, config))
+    };
+    let connect_unscoped = || {
+        let config = load_config(path.as_deref(), url.as_deref())?;
+        Ok::<_, ClientError>((BrenderApi::new(config.clone())?, config))
     };
     match command {
         ClientCommand::Init(init) => commands::init::run(init, url, path),
@@ -183,7 +205,7 @@ async fn run(
         ClientCommand::Pools => commands::pools::run(&connect()?.0).await,
         ClientCommand::Ps { watch } => return commands::ps::run(&connect()?.0, flags, watch).await,
         ClientCommand::Spend(spend) => commands::spend::run(&connect()?.0, spend).await,
-        ClientCommand::Admin(admin) => commands::admin::run(&connect()?.0, admin).await,
+        ClientCommand::Admin(admin) => commands::admin::run(&connect_unscoped()?.0, admin).await,
         ClientCommand::Scene(scene) => commands::scenes::run(&connect()?.0, scene).await,
         ClientCommand::Job(job) => {
             let (api, config) = connect()?;

@@ -1,4 +1,4 @@
-use std::{collections::HashSet, fmt::Write, path::Path, time::Duration};
+use std::{collections::HashSet, path::Path, time::Duration};
 
 use brender_client::{
     ClientError, Placed, Placement, SettleMode, SkippedEntry, WaitOutcome, session_ended,
@@ -218,13 +218,7 @@ impl Server {
         } else {
             initial
         };
-        let mut message = format::session(&latest);
-        for entry in skipped {
-            let _ = write!(message, "\nskipped {entry}");
-        }
-        let mut result = format::text(message);
-        result.is_error = Some(session_ended(latest.state));
-        Ok(result)
+        Ok(format::started(&latest, skipped))
     }
 
     async fn open_sessions(&self) -> Answer {

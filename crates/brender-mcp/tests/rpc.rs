@@ -179,7 +179,7 @@ impl Rpc {
             let (name, value) = line.split_once(':').ok_or("invalid header")?;
             headers.insert(name.to_lowercase(), value.trim().to_owned());
         }
-        if route.contains(" /v1/") {
+        if route.contains(" /v1/") && route != "GET /v1/health" {
             assert!(
                 headers
                     .get("authorization")

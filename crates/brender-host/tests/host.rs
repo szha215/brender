@@ -33,10 +33,16 @@ struct Reply {
     action: Action,
 }
 
+#[derive(Clone, Copy)]
 enum Action {
     None,
     Pause,
     Stop,
+    TouchPauseFile,
+    RemovePauseFile,
+    SymlinkPauseFile,
+    DirPauseFile,
+    LocalResume,
 }
 
 fn ok(path: &'static str, data: Value) -> Reply {
@@ -197,6 +203,50 @@ impl Trace {
     }
 }
 
+fn apply_action(action: Action, fake: &Fake, config: &HostConfig) -> Test<bool> {
+    match action {
+        Action::None => Ok(false),
+        Action::Pause => {
+            set_locally_paused(&config.state_dir, &config.pool, true)?;
+            Ok(false)
+        }
+        Action::LocalResume => {
+            set_locally_paused(&config.state_dir, &config.pool, false)?;
+            Ok(false)
+        }
+        Action::TouchPauseFile => {
+            if let Some(path) = &config.pause_file {
+                fs::write(path, b"paused\n")?;
+            }
+            Ok(false)
+        }
+        Action::RemovePauseFile => {
+            if let Some(path) = &config.pause_file {
+                let _ = fs::remove_file(path);
+            }
+            Ok(false)
+        }
+        Action::SymlinkPauseFile => {
+            if let Some(path) = &config.pause_file {
+                let target = config.state_dir.join("target.txt");
+                fs::write(&target, b"x")?;
+                std::os::unix::fs::symlink(&target, path)?;
+            }
+            Ok(false)
+        }
+        Action::DirPauseFile => {
+            if let Some(path) = &config.pause_file {
+                fs::create_dir(path)?;
+            }
+            Ok(false)
+        }
+        Action::Stop => {
+            fake.0.stop.cancel();
+            Ok(true)
+        }
+    }
+}
+
 async fn serve(
     listener: TcpListener,
     script: Vec<Reply>,
@@ -225,13 +275,8 @@ async fn serve(
             assert_eq!(body.get("session_id"), saved.get("session_id"));
         }
         calls.push((fake.now(), body));
-        match reply.action {
-            Action::None => (),
-            Action::Pause => set_locally_paused(&config.state_dir, &config.pool, true)?,
-            Action::Stop => {
-                fake.0.stop.cancel();
-                continue;
-            }
+        if apply_action(reply.action, fake, config)? {
+            continue;
         }
         fake.0
             .disconnect
@@ -248,13 +293,22 @@ async fn serve(
 }
 
 async fn replay(script: Vec<Reply>, finish: Option<u64>) -> Test<Trace> {
-    replay_with_version(script, finish, None).await
+    replay_full(script, finish, None, None).await
 }
 
 async fn replay_with_version(
     script: Vec<Reply>,
     finish: Option<u64>,
     blender_version: Option<&'static str>,
+) -> Test<Trace> {
+    replay_full(script, finish, blender_version, None).await
+}
+
+async fn replay_full(
+    script: Vec<Reply>,
+    finish: Option<u64>,
+    blender_version: Option<&'static str>,
+    pause_file_name: Option<&str>,
 ) -> Test<Trace> {
     let dir = tempfile::tempdir()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -269,6 +323,7 @@ async fn replay_with_version(
         source_app: None,
         runner_dir: None,
         keep_awake: false,
+        pause_file: pause_file_name.map(|name| dir.path().join(name)),
     };
     let fake = Fake(Rc::new(Events {
         finish: finish.map(Duration::from_millis),
@@ -636,5 +691,106 @@ async fn supported_patch_host_polls_own_version_and_accepts_canonical_digest() -
     assert_eq!(rejected.field(0, "blender_version")?, "5.4.0");
     assert!(rejected.field(2, "started_at")?.is_null());
     rejected.result?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pause_file_pauses_resumes_and_composes_without_killing_active_worker() -> Test {
+    let mut touch_while_running = idle();
+    touch_while_running.action = Action::TouchPauseFile;
+    let mut local_pause = pending();
+    local_pause.action = Action::Pause;
+    let mut local_resume = pending();
+    local_resume.action = Action::LocalResume;
+    let mut remove_file = pending();
+    remove_file.action = Action::RemovePauseFile;
+    let trace = replay_full(
+        vec![
+            pending(),
+            take(),
+            touch_while_running,
+            ended(),
+            local_pause,
+            local_resume,
+            remove_file,
+            pending(),
+            take(),
+            ended(),
+            idle(),
+            bye(),
+        ],
+        Some(3500),
+        None,
+        Some("external.pause"),
+    )
+    .await?;
+    assert_eq!(trace.spawned, 2);
+    assert_eq!(trace.stopped, None);
+    assert!(trace.field(3, "started_at")?.is_string());
+    assert_eq!(trace.field(4, "paused")?, true);
+    assert_eq!(trace.field(5, "paused")?, true);
+    assert_eq!(trace.field(6, "paused")?, true);
+    assert_eq!(trace.field(7, "paused")?, false);
+    trace.result?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mid_run_symlink_or_dir_at_pause_file_fails_closed_without_killing_worker() -> Test {
+    for action in [Action::SymlinkPauseFile, Action::DirPauseFile] {
+        let mut trigger = idle();
+        trigger.action = action;
+        let trace = replay_full(
+            vec![pending(), take(), trigger, ended(), pending(), bye()],
+            Some(3500),
+            None,
+            Some("external.pause"),
+        )
+        .await?;
+        assert_eq!(trace.spawned, 1);
+        assert_eq!(trace.stopped, None);
+        assert!(trace.field(3, "started_at")?.is_string());
+        assert_eq!(trace.field(4, "paused")?, true);
+        trace.result?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_rejects_directory_or_symlink_pause_file() -> Test {
+    let dir = tempfile::tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let key = format!("host_aaaaaaaaaaaa_{}", "b".repeat(64));
+    let api = BrenderApi::new(ClientConfig::new(
+        &format!("http://{}", listener.local_addr()?),
+        &key,
+    )?)?;
+    let bad_dir = dir.path().join("pause_dir");
+    fs::create_dir(&bad_dir)?;
+    let target = dir.path().join("real.flag");
+    fs::write(&target, b"")?;
+    let bad_link = dir.path().join("pause_link");
+    std::os::unix::fs::symlink(&target, &bad_link)?;
+    for pause_path in [bad_dir, bad_link] {
+        let config = HostConfig {
+            pool: "mac".parse()?,
+            state_dir: dir.path().to_owned(),
+            source_app: None,
+            runner_dir: None,
+            keep_awake: false,
+            pause_file: Some(pause_path),
+        };
+        let fake = Fake(Rc::new(Events::default()));
+        let res = run_with(
+            &api,
+            &config,
+            fake.clone(),
+            fake.clone(),
+            Identity(None),
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(res, Err(Error::Invalid(_))));
+    }
     Ok(())
 }

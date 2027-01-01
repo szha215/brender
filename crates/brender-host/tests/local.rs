@@ -3,8 +3,8 @@ use brender_host::{
     metal_app::{MetalBlenderApp, parse_blender_cli_version, validate_state_dir},
     metal_image_digest,
     orphan::{ProcessIdentity, Ps, cleanup_orphan, record_pid},
-    runner_files::{locate_runner, stage_runner},
-    state::helper_lock,
+    runner_files::{locate_runner, locate_runner_from_paths, stage_runner},
+    state::{helper_lock, is_pause_file_present, validate_pause_file},
 };
 use rustix::process::Pid;
 use serde_json::{Value, json};
@@ -287,5 +287,51 @@ fn proven_group_loses_term_resistant_member_after_leader_exits() -> Test {
     )?);
     assert_eq!(leader.0.wait()?.signal(), Some(15));
     assert_eq!(peer.0.wait()?.signal(), Some(9));
+    Ok(())
+}
+
+#[test]
+fn locate_runner_follows_symlinked_binary_before_cwd() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let opt = tmp.path().join("opt/brender");
+    let bin = tmp.path().join("bin");
+    let empty_cwd = tmp.path().join("empty_cwd");
+    let runner = opt.join("runtime/blender/brender_runner");
+    fs::create_dir_all(&runner)?;
+    fs::create_dir_all(&bin)?;
+    fs::create_dir_all(&empty_cwd)?;
+    for name in ["__main__.py", "loop.py"] {
+        fs::write(runner.join(name), name)?;
+    }
+    let real_exe = opt.join("brender");
+    fs::write(&real_exe, b"bin")?;
+    let link_exe = bin.join("brender");
+    symlink(&real_exe, &link_exe)?;
+    assert_eq!(
+        locate_runner_from_paths(&link_exe, &empty_cwd)?,
+        runner.canonicalize()?
+    );
+    Ok(())
+}
+
+#[test]
+fn pause_file_validation_and_presence_reject_non_regular_files() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let absent = tmp.path().join("pause.flag");
+    assert_eq!(validate_pause_file(&absent)?, std::path::absolute(&absent)?);
+    assert!(!is_pause_file_present(&absent));
+    fs::write(&absent, b"")?;
+    assert_eq!(validate_pause_file(&absent)?, std::path::absolute(&absent)?);
+    assert!(is_pause_file_present(&absent));
+
+    let dir = tmp.path().join("pause_dir");
+    fs::create_dir(&dir)?;
+    let link = tmp.path().join("pause_link");
+    symlink(&absent, &link)?;
+    for bad in [Path::new(""), Path::new("/"), dir.as_path(), link.as_path()] {
+        assert!(matches!(validate_pause_file(bad), Err(Error::Invalid(_))));
+    }
+    assert!(is_pause_file_present(&dir));
+    assert!(is_pause_file_present(&link));
     Ok(())
 }

@@ -47,10 +47,11 @@ HTTPS reverse proxy.
 On Apple Silicon macOS, configure the service URL and a per-host key and
 install Blender 5.3.x (>=5.3.1, <5.4.0). `brender host run` discovers the bundled
 process-isolated GPL-3.0-or-later [Blender runner](../runtime/blender/)
-automatically at `./runtime/blender` when run from the repository root or an
-extracted release archive, or accepts `--runner <PATH>` to point elsewhere (see
-the [runner boundary decision](adr/0003-gpl-runner-process-boundary.md)). Run
-the first command in one terminal and use pause/resume in a second terminal:
+automatically alongside the binary (following symlinks to the real binary path)
+or at `./runtime/blender` from the repository root, or accepts `--runner <PATH>`
+to point elsewhere (see the
+[runner boundary decision](adr/0003-gpl-runner-process-boundary.md)). Run the
+first command in one terminal and use pause/resume in a second terminal:
 
 ```sh
 brender host run --pool mac-1
@@ -58,9 +59,24 @@ brender host pause --pool mac-1
 brender host resume --pool mac-1
 ```
 
-- Pause and resume work offline. Pausing lets an active worker finish.
-- Use the same `--state-dir` outside `/Users` for all three commands if you
-  override the default cache location. Use `--blender-app` for a custom
+For external pause automation (for example, pausing before local GPU workloads
+or backups), pass `--pause-file <PATH>` to `brender host run`:
+
+```sh
+brender host run --pool mac-1 --pause-file "$HOME/.local/state/brender/local.pause"
+```
+
+- Pause and resume work offline. Pausing lets an active worker finish cleanly
+  and stops accepting new work until resumed.
+- `--pause-file` composes with `brender host pause` / `resume`: the host is
+  paused while either the pool's local pause flag or the pause file is present,
+  and `brender host resume` never modifies or removes the pause file.
+- Keep the pause file in a user-owned private directory, use a regular file
+  only (directories and symlinks are rejected at startup and fail closed to
+  paused if they appear mid-run), and assign a single automation owner to create
+  and remove it.
+- Use the same `--state-dir` outside `/Users` for `run`, `pause`, and `resume`
+  if you override the default cache location. Use `--blender-app` for a custom
   install.
 - The host prevents sleep during work. Add `--keep-awake` to include idle time.
 - The host launches `brender worker metal` automatically. Containers run the
@@ -166,7 +182,11 @@ brender session start --blank --on draw --minutes 30
 Use `brender session list` or `brender session status` without an ID to see
 open sessions, their pools, states, and estimated costs. Set `$SESSION` to a
 session ID and pass the latest generation from `status` (initially `1`). Add
-`--format png|jpg|webp` with `--render` to pick the preview image format:
+`--format png|jpg|webp` with `--render` to pick the preview image format (`webp`
+requires a worker-protocol-4 server; `exr` is batch-only via
+`brender submit --format exr`). Downloads written via `--to` or MCP
+`download_to` are persisted atomically with mode `0600` on Unix (`chmod` if
+sharing with another local process):
 
 ```sh
 brender session status "$SESSION"
@@ -226,18 +246,66 @@ the same `--id` for a session command.
 
 ## Client configuration
 
-- `BRENDER_API_URL` takes precedence over `BRENDER_URL`, then `api_url` in
-  `brender.toml`.
-- Supply the key through `BRENDER_API_KEY`, then `BRENDER_API_KEY_FILE`, then
-  the configuration file (`api_key_file` or inline `api_key`, not both).
-- Relative key paths in TOML resolve from the configuration file's directory.
-  Key file symlinks are rejected. Use HTTPS outside loopback and mode `0600` on
-  Unix.
+- Precedence for service URL: `--api-url`, then `BRENDER_API_URL`, then
+  `BRENDER_URL`, then a matched `[[projects]]` rule's `api_url`, then top-level
+  `api_url` in `brender.toml`.
+- Precedence for API key: `BRENDER_API_KEY`, then `BRENDER_API_KEY_FILE`, then
+  a matched `[[projects]]` rule's `api_key_file`, then top-level `api_key_file`
+  or inline `api_key` (never both).
+- Relative key paths in TOML resolve from the configuration file's directory
+  (never from the working directory or project directory). Key file symlinks
+  are rejected. Use HTTPS outside loopback and mode `0600` on Unix.
 - Default config path: `~/.config/brender/brender.toml` or
   `$XDG_CONFIG_HOME/brender/brender.toml`. Override with `BRENDER_CONFIG`.
 - Existing `default_pool` settings still work as an alias for `default_target`.
   The config file is optional when environment variables supply both service
   address and key.
+- `brender init` always emits the absolute path of the current `brender` binary
+  in its MCP configuration snippet. When upgrading an existing install, run
+  `which -a brender` to ensure no older binary takes precedence on `PATH`.
+
+### Per-directory `[[projects]]` routing
+
+Add `[[projects]]` entries to `brender.toml` to route client commands and
+`brender mcp` by working directory:
+
+```toml
+api_url = "https://render.example.org"
+api_key_file = "default.key"
+default_target = "draw"
+
+[targets]
+draw = ["mac-1", "gcp/l4"]
+
+[[projects]]
+dir = "~/work/studio-a"
+api_key_file = "studio-a.key"
+default_target = "mac-1"
+targets = { mac-1 = "mac-1" }
+```
+
+- `dir` must be an absolute path or `~/...` without `..`, symlinks at the
+  configured leaf, or duplicate normalized roots. The longest matching
+  canonical directory prefix wins.
+- `api_key_file` is required in every `[[projects]]` rule (inline `api_key` is
+  forbidden), and `brender.toml` must not be group- or world-writable when
+  `[[projects]]` rules are present.
+- `brender mcp` evaluates `[[projects]]` once from its startup working
+  directory. `brender host run` and `brender admin` intentionally ignore
+  `[[projects]]` so working directories never switch host or admin credentials.
+- Repo-local `.brender.toml` files are intentionally unsupported so untrusted
+  repositories cannot redirect keys or cloud spend.
+- Rules that keep the global origin inherit omitted `default_target` and
+  `[targets]` (replacing the whole `[targets]` map when `targets` is set).
+  Rules that change `api_url` origin reset top-level presets and require an
+  explicit `default_target` (including `"auto"`).
+- Origin binding prevents credential leakage: overriding `--api-url` /
+  `BRENDER_API_URL` to a different origin without also overriding the key is
+  rejected, as is overriding only the key when a matched rule changed origin.
+  Overriding both URL and key to a new origin clears the matched rule's presets.
+- `brender doctor` reports `project rule #N` on the `config` check and MCP
+  `pool_info` includes `"project_rule": N` (or `null`) without exposing raw
+  paths or key material.
 
 ## Rust client requests and waits
 
