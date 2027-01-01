@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "brender-capture"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "nix",
  "rustix",
@@ -131,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "brender-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "brender-client",
  "brender-core",
@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "brender-client"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "brender-protocol",
  "fastcdc",
@@ -174,7 +174,7 @@ dependencies = [
 
 [[package]]
 name = "brender-cloud"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -203,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "brender-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "brender-protocol",
  "jiff",
@@ -217,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "brender-host"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "brender-capture",
  "brender-client",
@@ -235,7 +235,7 @@ dependencies = [
 
 [[package]]
 name = "brender-mcp"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64",
  "brender-client",
@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "brender-protocol"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64",
  "getrandom 0.4.4",
@@ -272,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "brender-server-local"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "brender-worker"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "brender-capture",
  "brender-protocol",
@@ -2183,7 +2183,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ra-ap-rustc_lexer",
  "tempfile",

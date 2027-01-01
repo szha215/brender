@@ -7,7 +7,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
-brender-protocol = { path = "../brender-protocol", version = "0.1.1" }
+brender-protocol = { path = "../brender-protocol", version = "0.1.2" }
 fastcdc = "5.0.0"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 md-5 = { version = "0.11", default-features = false }

@@ -9,9 +9,9 @@ publish = false
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 base64 = "0.22"
-brender-cloud = { path = "../brender-cloud", version = "0.1.1" }
-brender-core = { path = "../brender-core", version = "0.1.1" }
-brender-protocol = { path = "../brender-protocol", version = "0.1.1" }
+brender-cloud = { path = "../brender-cloud", version = "0.1.2" }
+brender-core = { path = "../brender-core", version = "0.1.2" }
+brender-protocol = { path = "../brender-protocol", version = "0.1.2" }
 bytes = "1"
 flate2 = "1"
 form_urlencoded = "1"
@@ -38,9 +38,9 @@ rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "alloc"] }
-brender-client = { path = "../brender-client", version = "0.1.1" }
-brender-host = { path = "../brender-host", version = "0.1.1" }
-brender-worker = { path = "../brender-worker", version = "0.1.1" }
+brender-client = { path = "../brender-client", version = "0.1.2" }
+brender-host = { path = "../brender-host", version = "0.1.2" }
+brender-worker = { path = "../brender-worker", version = "0.1.2" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots-no-provider", "stream", "json"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 tempfile = "3"
