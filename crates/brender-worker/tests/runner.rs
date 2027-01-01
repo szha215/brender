@@ -227,5 +227,17 @@ async fn optix_process_ignores_missing_symlink_and_directory_cache_sources() -> 
     let process = BlenderProcess::start_in(&directory, Device::Optix, dir.path()).await?;
     assert!(!process.workspace().join("optix7cache.db").exists());
     process.quit().await?;
+
+    if !rustix::process::geteuid().is_root() {
+        use std::os::unix::fs::PermissionsExt;
+        let unreadable = dir.path().join("unreadable.db");
+        std::fs::write(&unreadable, b"unreadable-cache")?;
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000))?;
+        let mut config = fake("environment", &dir.path().join("probe"));
+        config.optix_cache_file = Some(unreadable);
+        let process = BlenderProcess::start_in(&config, Device::Optix, dir.path()).await?;
+        assert!(!process.workspace().join("optix7cache.db").exists());
+        process.quit().await?;
+    }
     Ok(())
 }

@@ -1,7 +1,7 @@
 use std::{
     collections::VecDeque,
     fs::{self, File},
-    io,
+    io::{self, Write},
     os::{
         fd::OwnedFd,
         unix::{
@@ -205,6 +205,14 @@ fn write_optix_cache(
     copy_result
 }
 
+fn write_optix_cache_warning(writer: &mut impl Write, error: &io::Error) {
+    let _ = writeln!(
+        writer,
+        "warning: could not stage OptiX cache: {}",
+        redact_text(&error.to_string())
+    );
+}
+
 fn stage_optix_cache(source: &Path, home: &Path, owner: Option<(u32, u32)>) {
     let Ok(meta) = fs::symlink_metadata(source) else {
         return;
@@ -216,11 +224,21 @@ fn stage_optix_cache(source: &Path, home: &Path, owner: Option<(u32, u32)>) {
     let result = open_optix_cache_source(source)
         .and_then(|mut input| write_optix_cache(&mut input, &destination, owner));
     if let Err(error) = result {
-        eprintln!(
-            "warning: could not stage OptiX cache: {}",
-            redact_text(&error.to_string())
-        );
+        write_optix_cache_warning(&mut io::stderr(), &error);
     }
+}
+
+async fn stage_optix_cache_in(
+    source: PathBuf,
+    home: TempDir,
+    owner: Option<(u32, u32)>,
+) -> Result<TempDir> {
+    tokio::task::spawn_blocking(move || {
+        stage_optix_cache(&source, home.path(), owner);
+        home
+    })
+    .await
+    .map_err(|_| Error::Io)
 }
 
 #[derive(Default)]
@@ -359,7 +377,7 @@ impl ChildProcess {
         if cfg!(target_os = "macos") {
             crate::macos_sandbox::verify_sandbox().await?;
         }
-        let home = crate::private_dir()?;
+        let mut home = crate::private_dir()?;
         let (parent, runner) = Socket::pair()?;
         let (reader, writer) = Socket::pair()?;
         let output = Arc::new(Output {
@@ -370,9 +388,9 @@ impl ChildProcess {
         let mut command = config.command(home.path(), scenes, runner, writer)?;
         let (owner, drop_owner) = resolve_blender_owner()?;
         if device == Device::Optix
-            && let Some(source) = config.optix_cache_file.as_deref()
+            && let Some(source) = config.optix_cache_file.clone()
         {
-            stage_optix_cache(source, home.path(), drop_owner);
+            home = stage_optix_cache_in(source, home, drop_owner).await?;
         }
         restrict_user(command.as_std_mut(), home.path(), drop_owner)?;
         let child = command.spawn()?;
@@ -653,9 +671,29 @@ fn scene_detail(reason: FailureReason, message: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, os::unix::fs::symlink};
+    use std::{
+        fs,
+        io::{self, Write},
+        os::unix::fs::{PermissionsExt, symlink},
+        time::Duration,
+    };
 
-    use super::{OPTIX_CACHE_NAME, open_optix_cache_source, stage_optix_cache};
+    use super::{
+        OPTIX_CACHE_NAME, open_optix_cache_source, stage_optix_cache, stage_optix_cache_in,
+        write_optix_cache_warning,
+    };
+
+    struct FailingWriter(io::ErrorKind);
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(self.0, "simulated stderr failure"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(self.0, "simulated stderr flush failure"))
+        }
+    }
 
     #[test]
     fn open_optix_cache_source_rejects_symlink_and_directory()
@@ -701,6 +739,66 @@ mod tests {
             stage_optix_cache(&source, clean_home.path(), Some((0, 0)));
             assert!(!clean_home.path().join(OPTIX_CACHE_NAME).exists());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn optix_cache_warning_ignores_full_or_broken_stderr_and_redacts_secrets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let error = io::Error::other("brw_secret_token https://example.invalid/signed?sig=abc");
+        for kind in [io::ErrorKind::BrokenPipe, io::ErrorKind::StorageFull] {
+            write_optix_cache_warning(&mut FailingWriter(kind), &error);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut full = fs::OpenOptions::new().write(true).open("/dev/full")?;
+            write_optix_cache_warning(&mut full, &error);
+        }
+        let mut buffer = Vec::new();
+        write_optix_cache_warning(&mut buffer, &error);
+        let rendered = String::from_utf8(buffer)?;
+        assert!(rendered.starts_with("warning: could not stage OptiX cache: "));
+        assert!(!rendered.contains("brw_secret_token"));
+        assert!(!rendered.contains("sig=abc"));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stage_optix_cache_in_runs_off_executor_and_retains_tempdir_on_cancel()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source_dir = tempfile::tempdir()?;
+        let source = source_dir.path().join(OPTIX_CACHE_NAME);
+        let payload = vec![0x5Au8; 256 * 1024];
+        fs::write(&source, &payload)?;
+
+        let home = tempfile::tempdir()?;
+        let (staged_home, ()) = tokio::join!(
+            stage_optix_cache_in(source.clone(), home, None),
+            tokio::time::sleep(Duration::from_millis(1)),
+        );
+        let staged_home = staged_home?;
+        let dest = staged_home.path().join(OPTIX_CACHE_NAME);
+        assert_eq!(fs::metadata(&dest)?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&dest)?, payload);
+        drop(staged_home);
+
+        let cancel_home = tempfile::tempdir()?;
+        let cancel_path = cancel_home.path().to_owned();
+        {
+            let mut staging = std::pin::pin!(stage_optix_cache_in(source, cancel_home, None));
+            tokio::select! {
+                biased;
+                _ = &mut staging => {}
+                () = std::future::ready(()) => {}
+            }
+        }
+        for _ in 0..200 {
+            if !cancel_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!cancel_path.exists());
         Ok(())
     }
 }
