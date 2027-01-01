@@ -1,8 +1,14 @@
 use std::{
     collections::VecDeque,
+    fs::{self, File},
+    io::{self, Write},
     os::{
         fd::OwnedFd,
-        unix::{fs::chown, net::UnixStream as Socket, process::CommandExt},
+        unix::{
+            fs::{chown, fchown},
+            net::UnixStream as Socket,
+            process::CommandExt,
+        },
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -23,7 +29,10 @@ use brender_protocol::{
     wire::FailureReason,
 };
 use command_fds::{CommandFdExt, FdMapping};
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::{
+    fs::{Mode, OFlags, open},
+    process::{Pid, Signal, kill_process_group},
+};
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -37,6 +46,8 @@ use crate::{Error, Result};
 
 const EXIT: Duration = Duration::from_secs(5);
 const REAP: Duration = Duration::from_secs(10);
+const OPTIX_CACHE_NAME: &str = "optix7cache.db";
+const DEFAULT_OPTIX_CACHE_FILE: &str = "/opt/brender-runner/optix/optix7cache.db";
 
 pub type Wrapper = Arc<dyn Fn(Command, &Path, &Path) -> Result<Command> + Send + Sync>;
 
@@ -45,6 +56,7 @@ pub struct RunnerConfig {
     pub script: PathBuf,
     pub version: Option<String>,
     pub required_device: Option<Device>,
+    pub optix_cache_file: Option<PathBuf>,
     pub start_timeout: Duration,
     pub wrap_command: Option<Wrapper>,
     pub on_cleanup: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -57,6 +69,7 @@ impl Default for RunnerConfig {
             script: "/opt/brender-runner/start.py".into(),
             version: None,
             required_device: None,
+            optix_cache_file: Some(PathBuf::from(DEFAULT_OPTIX_CACHE_FILE)),
             start_timeout: Duration::from_secs(300),
             wrap_command: None,
             on_cleanup: None,
@@ -133,10 +146,10 @@ fn base_environment(command: &mut Command, home: &Path) {
     }
 }
 
-fn restrict_user(command: &mut Command, home: &Path) -> Result<u32> {
+fn resolve_blender_owner() -> Result<(u32, Option<(u32, u32)>)> {
     let current = rustix::process::geteuid();
     if !current.is_root() {
-        return Ok(current.as_raw());
+        return Ok((current.as_raw(), None));
     }
     let account = nix::unistd::User::from_name("blender")
         .map_err(|_| Error::Config)?
@@ -146,9 +159,86 @@ fn restrict_user(command: &mut Command, home: &Path) -> Result<u32> {
     if uid == 0 || gid == 0 {
         return Err(Error::Config);
     }
-    chown(home, Some(uid), Some(gid))?;
-    command.gid(gid).uid(uid);
-    Ok(uid)
+    Ok((uid, Some((uid, gid))))
+}
+
+fn restrict_user(command: &mut Command, home: &Path, owner: Option<(u32, u32)>) -> Result<()> {
+    if let Some((uid, gid)) = owner {
+        chown(home, Some(uid), Some(gid))?;
+        command.gid(gid).uid(uid);
+    }
+    Ok(())
+}
+
+fn open_optix_cache_source(source: &Path) -> io::Result<File> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let fd = open(source, flags, Mode::empty()).map_err(io::Error::from)?;
+    let file = File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "OptiX cache source is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn write_optix_cache(
+    input: &mut File,
+    destination: &Path,
+    owner: Option<(u32, u32)>,
+) -> io::Result<()> {
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = open(destination, flags, Mode::RUSR | Mode::WUSR).map_err(io::Error::from)?;
+    let mut output = File::from(fd);
+    let copy_result = (|| -> io::Result<()> {
+        io::copy(input, &mut output)?;
+        if let Some((uid, gid)) = owner {
+            fchown(&output, Some(uid), Some(gid))?;
+        }
+        Ok(())
+    })();
+    if copy_result.is_err() {
+        drop(output);
+        let _ = fs::remove_file(destination);
+    }
+    copy_result
+}
+
+fn write_optix_cache_warning(writer: &mut impl Write, error: &io::Error) {
+    let _ = writeln!(
+        writer,
+        "warning: could not stage OptiX cache: {}",
+        redact_text(&error.to_string())
+    );
+}
+
+fn stage_optix_cache(source: &Path, home: &Path, owner: Option<(u32, u32)>) {
+    let Ok(meta) = fs::symlink_metadata(source) else {
+        return;
+    };
+    if !meta.is_file() {
+        return;
+    }
+    let destination = home.join(OPTIX_CACHE_NAME);
+    let result = open_optix_cache_source(source)
+        .and_then(|mut input| write_optix_cache(&mut input, &destination, owner));
+    if let Err(error) = result {
+        write_optix_cache_warning(&mut io::stderr(), &error);
+    }
+}
+
+async fn stage_optix_cache_in(
+    source: PathBuf,
+    home: TempDir,
+    owner: Option<(u32, u32)>,
+) -> Result<TempDir> {
+    tokio::task::spawn_blocking(move || {
+        stage_optix_cache(&source, home.path(), owner);
+        home
+    })
+    .await
+    .map_err(|_| Error::Io)
 }
 
 #[derive(Default)]
@@ -287,7 +377,7 @@ impl ChildProcess {
         if cfg!(target_os = "macos") {
             crate::macos_sandbox::verify_sandbox().await?;
         }
-        let home = crate::private_dir()?;
+        let mut home = crate::private_dir()?;
         let (parent, runner) = Socket::pair()?;
         let (reader, writer) = Socket::pair()?;
         let output = Arc::new(Output {
@@ -296,7 +386,13 @@ impl ChildProcess {
         });
         let channel = BufReader::new(stream(parent)?);
         let mut command = config.command(home.path(), scenes, runner, writer)?;
-        let owner = restrict_user(command.as_std_mut(), home.path())?;
+        let (owner, drop_owner) = resolve_blender_owner()?;
+        if device == Device::Optix
+            && let Some(source) = config.optix_cache_file.clone()
+        {
+            home = stage_optix_cache_in(source, home, drop_owner).await?;
+        }
+        restrict_user(command.as_std_mut(), home.path(), drop_owner)?;
         let child = command.spawn()?;
         let group = child
             .id()
@@ -571,4 +667,154 @@ fn scene_detail(reason: FailureReason, message: &str) -> Option<String> {
         }
     }
     (!message.is_empty()).then(|| message.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        io::{self, Write},
+        os::unix::fs::{PermissionsExt, symlink},
+        time::Duration,
+    };
+
+    use super::{
+        OPTIX_CACHE_NAME, open_optix_cache_source, stage_optix_cache, stage_optix_cache_in,
+        write_optix_cache_warning,
+    };
+
+    struct FailingWriter(io::ErrorKind);
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(self.0, "simulated stderr failure"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(self.0, "simulated stderr flush failure"))
+        }
+    }
+
+    #[test]
+    fn open_optix_cache_source_rejects_symlink_and_directory()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let regular = dir.path().join("real.db");
+        fs::write(&regular, b"optix-data")?;
+        let link = dir.path().join("link.db");
+        symlink(&regular, &link)?;
+
+        let symlink_err = open_optix_cache_source(&link)
+            .err()
+            .ok_or("expected symlink open to fail")?;
+        assert_eq!(
+            symlink_err.raw_os_error(),
+            Some(rustix::io::Errno::LOOP.raw_os_error())
+        );
+
+        let subdir = dir.path().join("dir");
+        fs::create_dir(&subdir)?;
+        let dir_err = open_optix_cache_source(&subdir)
+            .err()
+            .ok_or("expected directory open to fail")?;
+        assert_eq!(dir_err.kind(), std::io::ErrorKind::InvalidInput);
+        Ok(())
+    }
+
+    #[test]
+    fn stage_optix_cache_preserves_existing_file_and_cleans_up_on_chown_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source_dir = tempfile::tempdir()?;
+        let source = source_dir.path().join(OPTIX_CACHE_NAME);
+        fs::write(&source, b"new-cache-bytes")?;
+
+        let existing_home = tempfile::tempdir()?;
+        let existing_dest = existing_home.path().join(OPTIX_CACHE_NAME);
+        fs::write(&existing_dest, b"existing-bytes")?;
+        stage_optix_cache(&source, existing_home.path(), None);
+        assert_eq!(fs::read(&existing_dest)?, b"existing-bytes");
+
+        if !rustix::process::geteuid().is_root() {
+            let clean_home = tempfile::tempdir()?;
+            stage_optix_cache(&source, clean_home.path(), Some((0, 0)));
+            assert!(!clean_home.path().join(OPTIX_CACHE_NAME).exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn optix_cache_warning_ignores_full_or_broken_stderr_and_redacts_secrets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let error = io::Error::other("brw_secret_token https://example.invalid/signed?sig=abc");
+        for kind in [io::ErrorKind::BrokenPipe, io::ErrorKind::StorageFull] {
+            write_optix_cache_warning(&mut FailingWriter(kind), &error);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut full = fs::OpenOptions::new().write(true).open("/dev/full")?;
+            write_optix_cache_warning(&mut full, &error);
+        }
+        let mut buffer = Vec::new();
+        write_optix_cache_warning(&mut buffer, &error);
+        let rendered = String::from_utf8(buffer)?;
+        assert!(rendered.starts_with("warning: could not stage OptiX cache: "));
+        assert!(!rendered.contains("brw_secret_token"));
+        assert!(!rendered.contains("sig=abc"));
+        Ok(())
+    }
+
+    #[test]
+    fn stage_optix_cache_in_runs_off_executor_and_retains_tempdir_on_cancel()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source_dir = tempfile::tempdir()?;
+        let source = source_dir.path().join(OPTIX_CACHE_NAME);
+        let payload = vec![0x5Au8; 256 * 1024];
+        fs::write(&source, &payload)?;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()?;
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocker = runtime.spawn_blocking(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5))?;
+
+        let cancel_home = tempfile::tempdir()?;
+        let cancel_path = cancel_home.path().to_owned();
+        let home = tempfile::tempdir()?;
+
+        runtime.block_on(async {
+            let mut timer_won = false;
+            {
+                let mut staging =
+                    std::pin::pin!(stage_optix_cache_in(source.clone(), cancel_home, None));
+                tokio::select! {
+                    biased;
+                    _ = &mut staging => {}
+                    () = tokio::time::sleep(Duration::from_millis(10)) => {
+                        timer_won = true;
+                    }
+                }
+            }
+            assert!(timer_won);
+            assert!(cancel_path.exists());
+
+            release_tx.send(())?;
+            blocker.await?;
+
+            let staged_home = stage_optix_cache_in(source, home, None).await?;
+            let dest = staged_home.path().join(OPTIX_CACHE_NAME);
+            assert_eq!(fs::metadata(&dest)?.permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::read(&dest)?, payload);
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })?;
+
+        runtime.shutdown_timeout(Duration::from_secs(5));
+        assert!(!cancel_path.exists());
+        Ok(())
+    }
 }

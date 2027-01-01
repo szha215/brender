@@ -160,3 +160,84 @@ async fn queued_termination_survives_the_preparation_handoff() -> Test {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn optix_process_stages_regular_cache_file_into_workspace() -> Test {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let payload = b"SQLite format 3\0optix-cache-payload\x01\x02\xfe\xff";
+    let source = dir.path().join("optix7cache.db");
+    std::fs::write(&source, payload)?;
+
+    let mut config = fake("environment", &dir.path().join("probe"));
+    config.optix_cache_file = Some(source);
+
+    let process = BlenderProcess::start_in(&config, Device::Optix, dir.path()).await?;
+    let staged = process.workspace().join("optix7cache.db");
+    let meta = std::fs::symlink_metadata(&staged)?;
+    assert!(meta.is_file());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(std::fs::read(&staged)?, payload);
+    process.quit().await?;
+    assert!(!staged.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn non_optix_devices_do_not_stage_optix_cache_file() -> Test {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("optix7cache.db");
+    std::fs::write(&source, b"optix-cache-bytes")?;
+
+    for device in [Device::Metal, Device::Cpu] {
+        let mut config = fake("environment", &dir.path().join("probe"));
+        config.optix_cache_file = Some(source.clone());
+        let process = BlenderProcess::start_in(&config, device, dir.path()).await?;
+        assert!(!process.workspace().join("optix7cache.db").exists());
+        process.quit().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn optix_process_ignores_missing_symlink_and_directory_cache_sources() -> Test {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir()?;
+
+    let mut missing = fake("environment", &dir.path().join("probe"));
+    missing.optix_cache_file = Some(dir.path().join("missing.db"));
+    let process = BlenderProcess::start_in(&missing, Device::Optix, dir.path()).await?;
+    assert!(!process.workspace().join("optix7cache.db").exists());
+    process.quit().await?;
+
+    let target = dir.path().join("target.db");
+    std::fs::write(&target, b"must-never-be-followed")?;
+    let link = dir.path().join("symlink.db");
+    symlink(&target, &link)?;
+    let mut symlinked = fake("environment", &dir.path().join("probe"));
+    symlinked.optix_cache_file = Some(link);
+    let process = BlenderProcess::start_in(&symlinked, Device::Optix, dir.path()).await?;
+    assert!(!process.workspace().join("optix7cache.db").exists());
+    process.quit().await?;
+
+    let subdir = dir.path().join("cache-dir");
+    std::fs::create_dir(&subdir)?;
+    let mut directory = fake("environment", &dir.path().join("probe"));
+    directory.optix_cache_file = Some(subdir);
+    let process = BlenderProcess::start_in(&directory, Device::Optix, dir.path()).await?;
+    assert!(!process.workspace().join("optix7cache.db").exists());
+    process.quit().await?;
+
+    if !rustix::process::geteuid().is_root() {
+        use std::os::unix::fs::PermissionsExt;
+        let unreadable = dir.path().join("unreadable.db");
+        std::fs::write(&unreadable, b"unreadable-cache")?;
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000))?;
+        let mut config = fake("environment", &dir.path().join("probe"));
+        config.optix_cache_file = Some(unreadable);
+        let process = BlenderProcess::start_in(&config, Device::Optix, dir.path()).await?;
+        assert!(!process.workspace().join("optix7cache.db").exists());
+        process.quit().await?;
+    }
+    Ok(())
+}

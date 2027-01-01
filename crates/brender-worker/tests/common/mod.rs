@@ -15,6 +15,9 @@ pub fn fake(mode: &'static str, probe: &Path) -> RunnerConfig {
                         .get_envs()
                         .any(|(key, value)| key == "HOME" && value == Some(home.as_os_str()))
                 );
+                assert!(original.get_envs().any(|(key, value)| {
+                    key == "OPTIX_CACHE_PATH" && value == Some(home.as_os_str())
+                }));
                 let path = std::env::var_os("LD_LIBRARY_PATH");
                 assert_eq!(
                     original
