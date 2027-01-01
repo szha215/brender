@@ -31,8 +31,29 @@ pub enum ConfigProblem {
     KeyPermissions,
     #[error("targets require nonempty names and entries and cannot reference presets")]
     InvalidTarget,
+    #[error("invalid project routing rule")]
+    InvalidProject,
+    #[error("duplicate project routing directory")]
+    DuplicateProject,
+    #[error("API URL override does not match the selected project origin")]
+    OriginMismatch,
+    #[error("configuration file with project rules must not be group- or world-writable")]
+    InsecurePermissions,
     #[error("unable to configure TLS trust roots")]
     Tls,
+}
+
+pub(crate) fn with_webp_hint(error: ClientError, requested_webp: bool) -> ClientError {
+    match error {
+        ClientError::Refused(mut answer) if requested_webp && answer.code == "invalid_request" => {
+            answer.message = redact_text(&answer.message);
+            answer.message.push_str(
+                "\nIf this service lacks WebP support, choose png or jpg or run 'brender doctor'.",
+            );
+            ClientError::Refused(answer)
+        }
+        other => other,
+    }
 }
 
 pub(crate) fn pool_names(ids: &[PoolId]) -> String {

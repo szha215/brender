@@ -13,6 +13,44 @@ pub enum DoctorMode {
     Online,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServerProtocolSupport {
+    Supported,
+    Legacy,
+    Unknown,
+}
+
+#[must_use]
+pub fn protocol_support(protocols: &[Positive]) -> ServerProtocolSupport {
+    if protocols
+        .iter()
+        .any(|p| i64::from(*p) == brender_protocol::WORKER_PROTOCOL)
+    {
+        ServerProtocolSupport::Supported
+    } else if !protocols.is_empty()
+        && protocols
+            .iter()
+            .all(|p| i64::from(*p) < brender_protocol::WORKER_PROTOCOL)
+    {
+        ServerProtocolSupport::Legacy
+    } else {
+        ServerProtocolSupport::Unknown
+    }
+}
+
+#[must_use]
+pub fn protocol_compatibility_hint(protocols: &[Positive]) -> Option<&'static str> {
+    match protocol_support(protocols) {
+        ServerProtocolSupport::Supported => None,
+        ServerProtocolSupport::Legacy => Some(
+            "Worker protocol 4 absent; WebP previews and 'brender ps' (/v1/fleet) may be unavailable. Use png or jpg, 'brender pools', and 'brender session list'.",
+        ),
+        ServerProtocolSupport::Unknown => {
+            Some("Server did not advertise worker protocol 4; v4 features could not be verified.")
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Check {
@@ -39,6 +77,7 @@ pub enum Check {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct DoctorReport {
     pub checks: Vec<NamedCheck>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -61,7 +100,10 @@ impl DoctorReport {
         checks.extend(
             ["health", "auth", "pools", "targets"].map(|id| NamedCheck::new(id, Check::Skipped)),
         );
-        Self { checks }
+        Self {
+            checks,
+            warnings: Vec::new(),
+        }
     }
 }
 
@@ -89,26 +131,49 @@ impl From<ClientError> for Check {
 }
 
 impl BrenderApi {
+    fn config_check(&self) -> NamedCheck {
+        let mut check = NamedCheck::new("config", Check::Valid);
+        if let Some(rule) = self.config.matched_project_rule {
+            let mut hint = format!("project rule #{rule}");
+            if let Some(note) = &self.config.env_override_note {
+                let _ = write!(hint, " ({note})");
+            }
+            check.hint = Some(hint);
+        }
+        check
+    }
+
+    fn probe_policy(&self) -> CallPolicy {
+        CallPolicy {
+            deadline: Some(
+                self.policy
+                    .deadline
+                    .unwrap_or(PROBE_TIMEOUT)
+                    .min(PROBE_TIMEOUT),
+            ),
+            retry: Retry::Never,
+            ..self.policy
+        }
+    }
+
     pub async fn doctor(&self, mode: DoctorMode) -> DoctorReport {
         let mut health = NamedCheck::new("health", Check::Skipped);
         let mut auth = NamedCheck::new("auth", Check::Skipped);
         let mut pools = NamedCheck::new("pools", Check::Skipped);
         let mut targets = NamedCheck::new("targets", Check::Skipped);
+        let mut warnings = Vec::new();
         if mode == DoctorMode::Online {
-            let probe = self.with_policy(CallPolicy {
-                deadline: Some(
-                    self.policy
-                        .deadline
-                        .unwrap_or(PROBE_TIMEOUT)
-                        .min(PROBE_TIMEOUT),
-                ),
-                retry: Retry::Never,
-                ..self.policy
-            });
+            let probe = self.with_policy(self.probe_policy());
             health.status = match probe.health().await {
-                Ok(answer) => Check::Health {
-                    worker_protocols: answer.worker_protocols,
-                },
+                Ok(answer) => {
+                    if let Some(hint) = protocol_compatibility_hint(&answer.worker_protocols) {
+                        health.hint = Some(hint.to_owned());
+                        warnings.push(hint.to_owned());
+                    }
+                    Check::Health {
+                        worker_protocols: answer.worker_protocols,
+                    }
+                }
                 Err(error) => error.into(),
             };
             if matches!(health.status, Check::Health { .. }) {
@@ -136,13 +201,8 @@ impl BrenderApi {
             }
         }
         DoctorReport {
-            checks: vec![
-                NamedCheck::new("config", Check::Valid),
-                health,
-                auth,
-                pools,
-                targets,
-            ],
+            checks: vec![self.config_check(), health, auth, pools, targets],
+            warnings,
         }
     }
 

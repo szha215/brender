@@ -116,6 +116,12 @@ pub enum Host {
         runner: Option<PathBuf>,
         #[arg(long, help = "Also prevent idle sleep while waiting for work")]
         keep_awake: bool,
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Pause accepting new work while this regular file exists"
+        )]
+        pause_file: Option<PathBuf>,
     },
     #[command(about = "Stop accepting new work locally without interrupting a render")]
     Pause(LocalPool),
@@ -649,6 +655,9 @@ fn preview_format(name: &str) -> Result<ImageFormat, &'static str> {
         "png" => Ok(ImageFormat::Png),
         "jpg" | "jpeg" => Ok(ImageFormat::Jpeg),
         "webp" => Ok(ImageFormat::Webp),
+        "exr" => Err(
+            "exr is only supported for batch renders (use 'brender submit --format exr'); previews support png, jpg, or webp",
+        ),
         _ => Err("expected png, jpg, or webp"),
     }
 }

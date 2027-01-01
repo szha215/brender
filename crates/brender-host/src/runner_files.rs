@@ -16,21 +16,39 @@ fn valid(dir: &Path) -> bool {
 
 pub fn locate_runner(explicit: Option<&Path>) -> Result<PathBuf> {
     let configured = env::var_os("BRENDER_RUNNER_DIR").map(PathBuf::from);
-    let mut roots = vec![];
     if let Some(dir) = explicit.or(configured.as_deref()) {
-        roots.push(dir.to_owned());
-    } else {
-        let exe = env::current_exe()?;
+        return locate_in_roots(&[dir.to_owned()]);
+    }
+    let exe = env::current_exe()?;
+    let cwd = env::current_dir()?;
+    locate_runner_from_paths(&exe, &cwd)
+}
+
+pub fn locate_runner_from_paths(exe: &Path, cwd: &Path) -> Result<PathBuf> {
+    let mut roots: Vec<PathBuf> = exe
+        .ancestors()
+        .skip(1)
+        .take(4)
+        .map(|dir| dir.join("runtime/blender"))
+        .collect();
+    if let Ok(real_exe) = exe.canonicalize()
+        && real_exe != exe
+    {
         roots.extend(
-            exe.ancestors()
+            real_exe
+                .ancestors()
                 .skip(1)
                 .take(4)
                 .map(|dir| dir.join("runtime/blender")),
         );
-        roots.push(env::current_dir()?.join("runtime/blender"));
     }
+    roots.push(cwd.join("runtime/blender"));
+    locate_in_roots(&roots)
+}
+
+fn locate_in_roots(roots: &[PathBuf]) -> Result<PathBuf> {
     for root in roots {
-        for dir in [&root, &root.join("brender_runner")] {
+        for dir in [root, &root.join("brender_runner")] {
             if valid(dir) {
                 return Ok(dir.canonicalize()?);
             }

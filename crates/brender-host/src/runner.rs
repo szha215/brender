@@ -29,6 +29,7 @@ pub struct HostConfig {
     pub source_app: Option<PathBuf>,
     pub runner_dir: Option<PathBuf>,
     pub keep_awake: bool,
+    pub pause_file: Option<PathBuf>,
 }
 
 pub trait Worker {
@@ -76,6 +77,7 @@ enum Order<W> {
 struct Host<'a, S: Spawn, C, P> {
     api: &'a BrenderApi,
     config: &'a HostConfig,
+    pause_file: Option<PathBuf>,
     clock: C,
     spawn: S,
     identity: std::sync::Arc<P>,
@@ -118,6 +120,11 @@ pub async fn run_with(
     identity: impl ProcessIdentity + Send + Sync + 'static,
     stop: CancellationToken,
 ) -> Result<()> {
+    let pause_file = config
+        .pause_file
+        .as_deref()
+        .map(state::validate_pause_file)
+        .transpose()?;
     let _lock = match state::helper_lock(&config.state_dir, &config.pool) {
         Err(Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {
             return Err("another host holds the pool lock".into());
@@ -152,6 +159,7 @@ pub async fn run_with(
     let mut host = Host {
         api,
         config,
+        pause_file,
         clock,
         spawn,
         identity,
@@ -174,7 +182,13 @@ fn session() -> Result<OperationId> {
 
 impl<S: Spawn, C: Clock, P: ProcessIdentity + Send + Sync + 'static> Host<'_, S, C, P> {
     fn paused(&self) -> Result<bool> {
-        state::is_locally_paused(&self.config.state_dir, &self.config.pool)
+        Ok(
+            state::is_locally_paused(&self.config.state_dir, &self.config.pool)?
+                || self
+                    .pause_file
+                    .as_deref()
+                    .is_some_and(state::is_pause_file_present),
+        )
     }
 
     async fn drive(&mut self) -> Result<()> {

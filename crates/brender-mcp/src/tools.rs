@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use brender_client::{BrenderApi, CallPolicy, ClientConfig, ClientError};
+use brender_client::{BrenderApi, CallPolicy, ClientConfig, ClientError, PROBE_TIMEOUT, Retry};
 use brender_protocol::types::OperationId;
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
@@ -14,6 +14,7 @@ use rmcp::{
 use schemars::{JsonSchema, generate::SchemaSettings};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
+use tokio::time::Instant;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::format;
@@ -124,6 +125,20 @@ impl Server {
         })
     }
 
+    async fn pool_info(&self) -> Answer {
+        let start = Instant::now();
+        let pools = self.api.list_pools().await.map_err(format::error)?;
+        let remaining = TOOL_BUDGET.saturating_sub(start.elapsed());
+        let deadline = remaining.min(PROBE_TIMEOUT);
+        let probe = self.api.with_policy(CallPolicy {
+            deadline: Some(deadline),
+            idle_timeout: deadline,
+            retry: Retry::Never,
+        });
+        let protocols = probe.health().await.ok().map(|h| h.worker_protocols);
+        Ok(format::pools(&pools, &self.config, protocols.as_deref()))
+    }
+
     async fn dispatch(&self, request: CallToolRequestParams, ctx: &Context) -> Answer {
         let args = request.arguments.unwrap_or_default();
         let name = request.name.as_ref();
@@ -134,8 +149,7 @@ impl Server {
             match name {
                 "pool_info" => {
                     let Empty {} = parse(args)?;
-                    let pools = self.api.list_pools().await.map_err(format::error)?;
-                    Ok(format::pools(&pools, &self.config))
+                    self.pool_info().await
                 }
                 "execute_blender_code" => self.run(parse(args)?, ctx).await,
                 "save_session" => self.save(parse(args)?, ctx).await,

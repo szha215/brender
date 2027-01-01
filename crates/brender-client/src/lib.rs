@@ -21,7 +21,10 @@ pub use workflow::{
 pub use api::{BrenderApi, CallPolicy, Retry};
 pub use brender_protocol::client::{Placed, Placement, fleet::FleetEventEnvelope};
 pub use config::{ClientConfig, read_private_key};
-pub use doctor::{Check, DoctorMode, DoctorReport, NamedCheck};
+pub use doctor::{
+    Check, DoctorMode, DoctorReport, NamedCheck, ServerProtocolSupport,
+    protocol_compatibility_hint, protocol_support,
+};
 pub use error::{ClientError, ConfigProblem, ErrorClass};
 pub use files::Overwrite;
 pub use fleet::FleetEventStream;

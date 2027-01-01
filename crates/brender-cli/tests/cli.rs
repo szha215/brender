@@ -590,3 +590,128 @@ async fn loopback_http_does_not_read_the_system_certificate_file() -> Test {
     assert!(std::str::from_utf8(&out.stdout)?.contains("Default order: east, west"));
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn init_emits_absolute_current_exe_even_with_decoy_brender_on_path() -> Test {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let decoy = dir.path().join("brender");
+    fs::write(&decoy, "#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&decoy, fs::Permissions::from_mode(0o755))?;
+    let out_cfg = dir.path().join("brender.toml");
+    let dry = result(
+        cli()
+            .env("PATH", dir.path())
+            .arg("init")
+            .arg("--output")
+            .arg(&out_cfg)
+            .args(["--dry-run", "--compact"])
+            .spawn()?,
+        0,
+    )
+    .await?;
+    assert_eq!(
+        dry.pointer("/mcp/mcpServers/brender/command"),
+        Some(&json!(env!("CARGO_BIN_EXE_brender")))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn doctor_reports_legacy_protocol_warnings_while_staying_healthy() -> Test {
+    let server = Server::new().await?;
+    let child = server.start(&["doctor", "--json"])?;
+    server
+        .reply(
+            "GET /v1/health",
+            json!({"version":"0.1.0","worker_protocols":[1,2,3]}),
+        )
+        .await?;
+    server.reply("GET /v1/pools", pools()).await?;
+    let report = result(child, 0).await?;
+    assert_eq!(report.get("ok"), Some(&json!(true)));
+    assert!(
+        report
+            .pointer("/warnings/0")
+            .and_then(Value::as_str)
+            .is_some_and(|w| w.contains("Worker protocol 4 absent"))
+    );
+    assert_eq!(
+        report.pointer("/checks/1/hint"),
+        report.pointer("/warnings/0")
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_project_config(
+    root: &std::path::Path,
+    url: &str,
+    studio_key: &str,
+) -> Test<(std::path::PathBuf, std::path::PathBuf)> {
+    use std::os::unix::fs::PermissionsExt;
+    let cfg_dir = root.join("cfg");
+    let ws = root.join("work/studio-a");
+    fs::create_dir_all(&cfg_dir)?;
+    fs::create_dir_all(&ws)?;
+    for (name, val) in [("global.key", key().as_str()), ("studio.key", studio_key)] {
+        let p = cfg_dir.join(name);
+        fs::write(&p, val)?;
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600))?;
+    }
+    let cfg = cfg_dir.join("brender.toml");
+    fs::write(
+        &cfg,
+        format!(
+            "api_url = '{url}'\napi_key_file = 'global.key'\n\
+            [[projects]]\ndir = '{}'\napi_key_file = 'studio.key'\n",
+            ws.display()
+        ),
+    )?;
+    fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600))?;
+    Ok((cfg, ws))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn project_routing_scopes_client_commands_but_never_admin() -> Test {
+    let server = Server::new().await?;
+    let root = tempfile::tempdir()?;
+    let studio_key = format!("render_aaaaaaaaaaaa_{}", "2".repeat(64));
+    let (cfg, ws) = write_project_config(root.path(), &server.url, &studio_key)?;
+    let run_in = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_brender"))
+            .env_clear()
+            .env("BRENDER_CONFIG", &cfg)
+            .current_dir(&ws)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    };
+    let doc = result(run_in(&["doctor", "--offline", "--json"])?, 0).await?;
+    assert_eq!(
+        doc.pointer("/checks/0/hint"),
+        Some(&json!("project rule #1"))
+    );
+    assert_eq!(doc.get("warnings"), Some(&json!([])));
+
+    let admin_child = run_in(&["admin", "status", "--json"])?;
+    server
+        .reply(
+            "GET /v1/admin/status",
+            json!({
+                "paused":false,
+                "stop_workers":false,
+                "today":{"period":"2026-01-01","limit_nano_usd":0,"settled_nano_usd":0,"reserved_nano_usd":0},
+                "this_month":{"period":"2026-01","limit_nano_usd":0,"settled_nano_usd":0,"reserved_nano_usd":0},
+                "pools":[],"workers":[]
+            }),
+        )
+        .await?;
+    let admin = result(admin_child, 0).await?;
+    assert_eq!(admin.get("paused"), Some(&json!(false)));
+    Ok(())
+}

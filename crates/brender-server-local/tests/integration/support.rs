@@ -296,6 +296,7 @@ pub fn spawn_host_loop(
         source_app: None,
         runner_dir: None,
         keep_awake: false,
+        pause_file: None,
     };
     let spawner = WorkerSpawner {
         runner_script,

@@ -18,6 +18,7 @@ use tokio::{fs, sync::Semaphore, time::Instant};
 use crate::{
     BrenderApi, ClientError, DEFAULT_DOWNLOAD_CONCURRENCY, Overwrite, Result, WaitOutcome,
     api::{RequestKind, wait_query},
+    error::with_webp_hint,
     files::Renew,
 };
 
@@ -50,11 +51,13 @@ impl BrenderApi {
         request
             .validate()
             .map_err(|_| ClientError::InvalidRequest)?;
+        let requested_webp = request.render.format == Some(ImageFormat::Webp);
         self.call(
             self.keyed("jobs", key)?.json(request),
             RequestKind::Reconcile,
         )
         .await
+        .map_err(|error| with_webp_hint(error, requested_webp))
     }
 
     pub async fn list_jobs(&self, limit: Option<Positive>, page: Option<&str>) -> Result<JobList> {

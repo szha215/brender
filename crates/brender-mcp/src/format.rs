@@ -1,10 +1,13 @@
 use std::{fmt::Write, sync::LazyLock};
 
-use brender_client::{ClientConfig, ClientError, StopOutcome, StopWarning};
+use brender_client::{
+    ClientConfig, ClientError, SkippedEntry, StopOutcome, StopWarning, protocol_compatibility_hint,
+    session_ended,
+};
 use brender_protocol::{
     client::{CommandAnswer, CommandSummary, LimitLeft, PoolsAnswer, SessionAnswer, SessionState},
     redact::{format_refusal, printable, redact_text},
-    types::{NanoUsd, OperationId, SessionId, UtcTime},
+    types::{NanoUsd, OperationId, Positive, SessionId, UtcTime},
     wire::{CommandKind, FailureReason},
 };
 use regex_lite::Regex;
@@ -81,7 +84,11 @@ fn limit(left: &LimitLeft) -> Value {
     })
 }
 
-pub fn pools(answer: &PoolsAnswer, config: &ClientConfig) -> CallToolResult {
+pub fn pools(
+    answer: &PoolsAnswer,
+    config: &ClientConfig,
+    worker_protocols: Option<&[Positive]>,
+) -> CallToolResult {
     let limits = answer
         .limits_left
         .as_ref()
@@ -111,16 +118,25 @@ pub fn pools(answer: &PoolsAnswer, config: &ClientConfig) -> CallToolResult {
         targets.insert(redact_text(name), Value::Array(safe.collect()));
     }
     let mut result = json!({
-        "targets":targets,
+        "targets": targets,
         "paused": answer.paused,
         "default_pool_order": answer.default_pool_order,
         "limits_left": limits,
-        "pools": pools
+        "pools": pools,
+        "worker_protocols": worker_protocols,
+        "project_rule": config.matched_project_rule
     });
-    if let Some(default) = &config.default_target
-        && let Some(fields) = result.as_object_mut()
-    {
-        fields.insert("default_target".into(), Value::String(redact_text(default)));
+    if let Some(fields) = result.as_object_mut() {
+        if let Some(default) = &config.default_target {
+            fields.insert("default_target".into(), Value::String(redact_text(default)));
+        }
+        let compatibility_hint = match worker_protocols {
+            Some(protocols) => protocol_compatibility_hint(protocols),
+            None => Some("Could not verify server worker protocols (/v1/health failed)."),
+        };
+        if let Some(hint) = compatibility_hint {
+            fields.insert("compatibility_hint".into(), Value::String(hint.into()));
+        }
     }
     CallToolResult::success(vec![ContentBlock::text(result.to_string())])
 }
@@ -306,6 +322,7 @@ fn status_json(session: &SessionAnswer, since: Option<usize>) -> Value {
         "pool": session.pool,
         "state": session.state,
         "generation": session.generation,
+        "worker_protocol": session.image.worker_protocol,
         "limit_at": session.limit_at,
         "idle_since": session.idle_since,
         "idle_seconds": idle_seconds,
@@ -318,6 +335,22 @@ fn status_json(session: &SessionAnswer, since: Option<usize>) -> Value {
         "waiting": session.waiting,
         "waiting_detail": redact_text(&session.waiting_detail)
     })
+}
+
+fn with_status_json(human: &str, session: &SessionAnswer, since: Option<usize>) -> CallToolResult {
+    let mut full = redact_text(human);
+    let _ = write!(full, "\n{}", status_json(session, since));
+    CallToolResult::success(vec![ContentBlock::text(full)])
+}
+
+pub fn started(s: &SessionAnswer, skipped: &[SkippedEntry]) -> CallToolResult {
+    let mut message = session(s);
+    for entry in skipped {
+        let _ = write!(message, "\nskipped {entry}");
+    }
+    let mut result = with_status_json(&message, s, None);
+    result.is_error = Some(session_ended(s.state));
+    result
 }
 
 pub fn status(
@@ -341,8 +374,7 @@ pub fn status(
             None
         }
     };
-    let _ = write!(message, "\n{}", status_json(s, since));
-    text(message)
+    with_status_json(&message, s, since)
 }
 
 pub fn stop_uncertain(id: &SessionId, cause: ClientError) -> String {

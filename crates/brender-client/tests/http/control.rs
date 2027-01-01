@@ -2,9 +2,13 @@ use std::{fs, time::Duration};
 
 use brender_client::{
     BrenderApi, Check, ClientConfig, ClientError, ConfigProblem, DoctorMode, DoctorReport,
-    PictureDelivery, WaitOutcome,
+    PictureDelivery, ServerProtocolSupport, WaitOutcome, protocol_compatibility_hint,
+    protocol_support,
 };
-use brender_protocol::client::{CommandState, JobRequest, JobState};
+use brender_protocol::{
+    client::{CommandRequest, CommandState, JobRequest, JobState},
+    types::Positive,
+};
 use serde_json::{Value, json};
 
 fn status(report: &DoctorReport, id: &str) -> Test<Check> {
@@ -651,6 +655,186 @@ fn doctor_serializes_config_failure_and_skipped_probes_as_tagged_checks() -> Tes
     assert_eq!(checks.len(), 5);
     for check in checks.iter().skip(1) {
         assert_eq!(check.get("status"), Some(&json!("skipped")));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn doctor_classifies_legacy_v4_and_unknown_worker_protocols() -> Test {
+    let pos = |n: i64| -> Test<Positive> { Ok(Positive::try_from(n)?) };
+    assert_eq!(
+        protocol_support(&[pos(1)?, pos(2)?, pos(3)?]),
+        ServerProtocolSupport::Legacy
+    );
+    assert_eq!(
+        protocol_support(&[pos(4)?]),
+        ServerProtocolSupport::Supported
+    );
+    assert_eq!(
+        protocol_support(&[pos(3)?, pos(4)?]),
+        ServerProtocolSupport::Supported
+    );
+    assert_eq!(protocol_support(&[]), ServerProtocolSupport::Unknown);
+    assert_eq!(protocol_support(&[pos(5)?]), ServerProtocolSupport::Unknown);
+    assert!(protocol_compatibility_hint(&[pos(4)?]).is_none());
+
+    let server = Server::start().await?;
+    let api = server.api()?;
+    for (wire_protos, expected_fragment) in [
+        (json!([1, 2, 3]), Some("Worker protocol 4 absent")),
+        (json!([4]), None),
+        (json!([3, 4]), None),
+        (json!([]), Some("did not advertise worker protocol 4")),
+        (json!([5]), Some("did not advertise worker protocol 4")),
+    ] {
+        let serve = async {
+            server
+                .accept("GET /v1/health")
+                .await?
+                .answer(200, json!({"version":"v","worker_protocols":wire_protos}))
+                .await?;
+            server
+                .accept("GET /v1/pools")
+                .await?
+                .answer(200, json!({"paused":false,"pools":[]}))
+                .await
+        };
+        let (report, wire) = tokio::join!(api.doctor(DoctorMode::Online), serve);
+        wire?;
+        let health = report.checks.get(1).ok_or("missing health check")?;
+        if let Some(fragment) = expected_fragment {
+            assert!(
+                health.hint.as_deref().is_some_and(|h| h.contains(fragment)),
+                "{health:?}"
+            );
+            assert_eq!(report.warnings.len(), 1);
+            assert_eq!(
+                report.warnings.first().map(String::as_str),
+                health.hint.as_deref()
+            );
+        } else {
+            assert!(health.hint.is_none(), "{health:?}");
+            assert_eq!(report.warnings, Vec::<String>::new());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn webp_invalid_request_appends_hint_without_downgrade_or_retry_on_commands_and_jobs() -> Test
+{
+    let server = Server::start().await?;
+    let api = server.api()?;
+    let sid = SESSION.parse()?;
+    for (fmt, code, expect_hint) in [
+        ("webp", "invalid_request", true),
+        ("png", "invalid_request", false),
+        ("webp", "wrong_state", false),
+    ] {
+        let cmd: CommandRequest = serde_json::from_value(json!({
+            "command_id":"c1","generation":1,"kind":"run","code":"",
+            "preview":{"frames":[1],"render":{"format":fmt}}
+        }))?;
+        let serve = async {
+            let ex = server
+                .accept(&format!(
+                    "POST /v1/sessions/{SESSION}/commands?pictures=inline"
+                ))
+                .await?;
+            assert_eq!(
+                serde_json::from_slice::<Value>(&ex.body)?.pointer("/preview/render/format"),
+                Some(&json!(fmt))
+            );
+            ex.answer(400, json!({"code":code,"message":"bad format"}))
+                .await
+        };
+        let (res, wire) = tokio::join!(api.submit_command(&sid, &cmd, None), serve);
+        wire?;
+        let Err(ClientError::Refused(answer)) = res else {
+            return Err("expected Refused".into());
+        };
+        assert_eq!(answer.code, code);
+        assert_eq!(answer.message.contains("brender doctor"), expect_hint);
+    }
+
+    for (fmt, expect_hint) in [("webp", true), ("png", false)] {
+        let req: JobRequest = serde_json::from_value(json!({
+            "scene_sha256":HASH,"frames":[1],"render":{"format":fmt}
+        }))?;
+        let serve = async {
+            let ex = server.accept("POST /v1/jobs").await?;
+            ex.answer(
+                400,
+                json!({"code":"invalid_request","message":"bad format"}),
+            )
+            .await
+        };
+        let (res, wire) = tokio::join!(api.submit_job(&req, "job-k"), serve);
+        wire?;
+        let Err(ClientError::Refused(answer)) = res else {
+            return Err("expected Refused".into());
+        };
+        assert_eq!(answer.code, "invalid_request");
+        assert_eq!(answer.message.contains("brender doctor"), expect_hint);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn webp_outcome_unknown_after_transient_error_never_adds_hint() -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?;
+    let sid = SESSION.parse()?;
+    let cmd: CommandRequest = serde_json::from_value(json!({
+        "command_id":"c2","generation":1,"kind":"run","code":"",
+        "preview":{"frames":[1],"render":{"format":"webp"}}
+    }))?;
+    let route = format!("POST /v1/sessions/{SESSION}/commands?pictures=inline");
+    let serve = async {
+        server.accept(&route).await?.answer(503, json!({})).await?;
+        server
+            .accept(&route)
+            .await?
+            .answer(400, json!({"code":"invalid_request","message":"late"}))
+            .await
+    };
+    let (res, wire) = tokio::join!(api.submit_command(&sid, &cmd, None), serve);
+    wire?;
+    assert!(matches!(res, Err(ClientError::OutcomeUnknown)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn webp_hint_survives_line_scoped_redaction_of_server_message() -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?;
+    let sid = SESSION.parse()?;
+    let cmd: CommandRequest = serde_json::from_value(json!({
+        "command_id":"c3","generation":1,"kind":"run","code":"",
+        "preview":{"frames":[1],"render":{"format":"webp"}}
+    }))?;
+    for server_msg in ["bad format api_key=synthetic", "bad format api_key="] {
+        let serve = async {
+            server
+                .accept(&format!(
+                    "POST /v1/sessions/{SESSION}/commands?pictures=inline"
+                ))
+                .await?
+                .answer(400, json!({"code":"invalid_request","message":server_msg}))
+                .await
+        };
+        let (res, wire) = tokio::join!(api.submit_command(&sid, &cmd, None), serve);
+        wire?;
+        let err = res.err().ok_or("expected error")?;
+        let rendered = brender_protocol::redact::redact_text(&err.to_string());
+        assert!(rendered.contains("[redacted]"), "{rendered}");
+        assert!(!rendered.contains("synthetic"), "{rendered}");
+        assert!(
+            rendered.contains(
+                "If this service lacks WebP support, choose png or jpg or run 'brender doctor'."
+            ),
+            "{rendered}"
+        );
     }
     Ok(())
 }

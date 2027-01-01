@@ -875,10 +875,17 @@ async fn session_run_supports_webp_jpg_png_formats_and_rejects_exr() -> Test {
         let data = result(child, 0).await?;
         assert_eq!(data.get("state"), Some(&json!("done")));
     }
-    let bad = server.start(&[
-        "session", "run", SESSION, "--render", "1", "--format", "exr",
+    for raw in ["exr", "EXR"] {
+        let bad = server.start(&["session", "run", SESSION, "--render", "1", "--format", raw])?;
+        let out = finish(bad, 3).await?;
+        assert!(std::str::from_utf8(&out.stderr)?.contains(
+            "exr is only supported for batch renders (use 'brender submit --format exr'); previews support png, jpg, or webp"
+        ));
+    }
+    let unknown = server.start(&[
+        "session", "run", SESSION, "--render", "1", "--format", "avif",
     ])?;
-    let out = finish(bad, 3).await?;
+    let out = finish(unknown, 3).await?;
     assert!(std::str::from_utf8(&out.stderr)?.contains("expected png, jpg, or webp"));
     Ok(())
 }

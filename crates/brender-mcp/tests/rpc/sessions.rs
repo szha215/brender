@@ -34,9 +34,16 @@ async fn pool_info_is_compact_and_discards_sensitive_fields() -> Test {
     let mut rpc = Rpc::configured(Some("draw".into())).await?;
     rpc.call("pool_info", json!({})).await?;
     rpc.accept("GET /v1/pools").await?.json(pools()).await?;
+    rpc.accept("GET /v1/health")
+        .await?
+        .json(json!({"status":"ok","version":"0.1.1","worker_protocols":[4]}))
+        .await?;
     let (text, _) = rpc.success().await?;
     let value: Value = serde_json::from_str(&text)?;
     assert_eq!(value.to_string(), text);
+    assert_eq!(value.get("worker_protocols"), Some(&json!([4])));
+    assert_eq!(value.get("project_rule"), Some(&Value::Null));
+    assert!(value.get("compatibility_hint").is_none());
     assert_eq!(value.pointer("/targets/api_key"), Some(&json!(["gcp/l4"])));
     assert_eq!(
         value.pointer("/targets/[redacted]"),
@@ -291,6 +298,7 @@ async fn status_reports_the_last_save_and_stop_flags_unsaved_changes() -> Test {
             assert!(text.contains("keep"));
             let data: Value = serde_json::from_str(text.lines().last().ok_or("no status")?)?;
             assert_eq!(data.get("commands_since_save"), Some(&json!(1)));
+            assert_eq!(data.get("worker_protocol"), Some(&json!(4)));
             assert_eq!(data.get("cost_usd"), Some(&json!(0.125)));
             assert_eq!(data.get("last_save"), Some(&json!(HASH)));
             assert_eq!(data.get("idle_seconds"), Some(&Value::Null));
@@ -385,6 +393,10 @@ async fn cancelled_preparation_aborts_the_inflight_read_or_upload_before_launch(
     }
     rpc.call("pool_info", json!({})).await?;
     rpc.accept("GET /v1/pools").await?.json(pools()).await?;
+    rpc.accept("GET /v1/health")
+        .await?
+        .json(json!({"status":"ok","version":"0.1.1","worker_protocols":[4]}))
+        .await?;
     assert!(rpc.success().await?.0.contains("mac-1"));
     rpc.close().await
 }
@@ -463,6 +475,10 @@ async fn offline_preset_entry_falls_through_and_unknown_targets_are_redacted() -
     let (text, _) = rpc.success().await?;
     assert!(text.contains(SESSION) && text.contains("pool l4-east"));
     assert!(text.lines().any(|line| line == "skipped mac-1 (offline)"));
+    let summary: Value = serde_json::from_str(text.lines().last().ok_or("no status json")?)?;
+    assert_eq!(summary.get("pool"), Some(&json!("l4-east")));
+    assert_eq!(summary.get("worker_protocol"), Some(&json!(4)));
+    assert_eq!(summary.get("commands_since_save"), Some(&Value::Null));
     rpc.call("start_session", json!({"scene":HASH,"target":key()}))
         .await?;
     rpc.accept("GET /v1/pools").await?.json(pools()).await?;
@@ -682,5 +698,129 @@ async fn session_status_clamps_expired_and_future_timers_and_handles_single_dead
             );
         }
     }
+    rpc.close().await
+}
+
+#[tokio::test]
+async fn pool_info_reports_protocol_compatibility_and_survives_health_failure() -> Test {
+    let mut rpc = Rpc::open().await?;
+    for (status, body, expected_protos, expected_hint) in [
+        (
+            200,
+            json!({"version":"1","worker_protocols":[1,2,3]}),
+            json!([1, 2, 3]),
+            Some("Worker protocol 4 absent"),
+        ),
+        (
+            200,
+            json!({"version":"1","worker_protocols":[3,4]}),
+            json!([3, 4]),
+            None,
+        ),
+        (
+            200,
+            json!({"version":"1","worker_protocols":[]}),
+            json!([]),
+            Some("did not advertise worker protocol 4"),
+        ),
+        (
+            200,
+            json!({"version":"1","worker_protocols":[5]}),
+            json!([5]),
+            Some("did not advertise worker protocol 4"),
+        ),
+        (
+            503,
+            json!({"message":"down"}),
+            Value::Null,
+            Some("/v1/health failed"),
+        ),
+    ] {
+        rpc.call("pool_info", json!({})).await?;
+        rpc.accept("GET /v1/pools").await?.json(pools()).await?;
+        rpc.accept("GET /v1/health")
+            .await?
+            .bytes(status, body.to_string().as_bytes())
+            .await?;
+        let (text, _) = rpc.success().await?;
+        let value: Value = serde_json::from_str(&text)?;
+        assert_eq!(value.get("worker_protocols"), Some(&expected_protos));
+        assert_eq!(value.pointer("/pools/0/pool"), Some(&json!("mac-1")));
+        match expected_hint {
+            Some(fragment) => assert!(
+                value
+                    .get("compatibility_hint")
+                    .and_then(Value::as_str)
+                    .is_some_and(|h| h.contains(fragment)),
+                "{value}"
+            ),
+            None => assert!(value.get("compatibility_hint").is_none(), "{value}"),
+        }
+    }
+    rpc.close().await
+}
+
+#[tokio::test]
+async fn start_session_appends_trailing_status_json_for_ready_and_failed_starts() -> Test {
+    let mut rpc = Rpc::open().await?;
+    rpc.call("start_session", json!({"scene":HASH})).await?;
+    rpc.accept("POST /v1/sessions")
+        .await?
+        .json(session("ready"))
+        .await?;
+    let (ready_text, _) = rpc.success().await?;
+    assert!(ready_text.starts_with(&format!("session_id: {SESSION}\nready")));
+    let ready_json: Value = serde_json::from_str(ready_text.lines().last().ok_or("missing json")?)?;
+    assert_eq!(ready_json.get("session"), Some(&json!(SESSION)));
+    assert_eq!(ready_json.get("state"), Some(&json!("ready")));
+    assert_eq!(ready_json.get("worker_protocol"), Some(&json!(4)));
+    assert_eq!(ready_json.get("commands_since_save"), Some(&Value::Null));
+
+    rpc.call("start_session", json!({"scene":HASH})).await?;
+    rpc.accept("POST /v1/sessions")
+        .await?
+        .json(session("refused"))
+        .await?;
+    let refused_text = rpc.failure().await?;
+    let refused_json: Value =
+        serde_json::from_str(refused_text.lines().last().ok_or("missing json")?)?;
+    assert_eq!(refused_json.get("state"), Some(&json!("refused")));
+    assert_eq!(refused_json.get("worker_protocol"), Some(&json!(4)));
+    assert_eq!(refused_json.get("commands_since_save"), Some(&Value::Null));
+    rpc.close().await
+}
+
+#[tokio::test]
+async fn start_session_waiting_timeout_redacts_hostile_detail_before_json_serialization() -> Test {
+    let mut rpc = Rpc::open().await?;
+    let mut waiting = session("waiting");
+    let obj = waiting.as_object_mut().ok_or("session")?;
+    obj.insert("waiting".into(), json!("waiting_for_capacity"));
+    obj.insert(
+        "waiting_detail".into(),
+        json!(format!(
+            "api_key=leaked \"quoted\"\nhttps://example.invalid/signed-secret\x1b[31m {}",
+            key()
+        )),
+    );
+    rpc.call("start_session", json!({"scene":HASH,"wait_seconds":5}))
+        .await?;
+    rpc.accept("POST /v1/sessions").await?.json(waiting).await?;
+    let _poll = rpc
+        .accept(&format!("GET /v1/sessions/{SESSION}?wait_seconds=5"))
+        .await?;
+    super::deadlines::advance(Duration::from_secs(6)).await;
+    let (wait_text, _) = rpc.success().await?;
+    assert!(wait_text.contains(&format!("Check session_status(session_id='{SESSION}')")));
+    let wait_json: Value = serde_json::from_str(wait_text.lines().last().ok_or("missing json")?)?;
+    assert_eq!(wait_json.get("state"), Some(&json!("waiting")));
+    assert_eq!(wait_json.get("worker_protocol"), Some(&json!(4)));
+    assert_eq!(wait_json.get("commands_since_save"), Some(&Value::Null));
+    let detail = wait_json
+        .get("waiting_detail")
+        .and_then(Value::as_str)
+        .ok_or("waiting_detail")?;
+    assert!(detail.contains("[redacted]"));
+    assert!(!detail.contains("leaked") && !detail.contains("signed-secret"));
     rpc.close().await
 }

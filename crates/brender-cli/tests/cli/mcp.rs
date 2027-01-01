@@ -82,6 +82,12 @@ async fn stdio_advertises_the_manifest_and_calls_the_authenticated_pool_api() ->
     )
     .await?;
     server.reply("GET /v1/pools", pools()).await?;
+    server
+        .reply(
+            "GET /v1/health",
+            json!({"status":"ok","version":"0.1.1","worker_protocols":[4]}),
+        )
+        .await?;
     let result = receive(&mut stdout, 3).await?;
     assert_eq!(result.get("isError"), Some(&json!(false)));
     let text = result
@@ -223,4 +229,56 @@ async fn sigterm_drains_the_unclaimed_start_stop_with_stdin_open() -> Test {
     let _stdin = child.stdin.take().ok_or("missing stdin")?;
     signal(&child, "-TERM").await?;
     confirm_stop(&server, child, 143).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_pool_info_reports_startup_project_rule() -> Test {
+    let server = Server::new().await?;
+    let root = tempfile::tempdir()?;
+    let (cfg, ws) = super::write_project_config(root.path(), &server.url, &key())?;
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_brender"))
+        .env_clear()
+        .env("BRENDER_CONFIG", &cfg)
+        .current_dir(&ws)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdout = BufReader::new(child.stdout.take().ok_or("missing stdout")?);
+    send(&mut child, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+        "protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}
+    }})).await?;
+    let _ = receive(&mut stdout, 1).await?;
+    send(
+        &mut child,
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    )
+    .await?;
+    send(
+        &mut child,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"pool_info","arguments":{}}}),
+    )
+    .await?;
+    server.reply("GET /v1/pools", pools()).await?;
+    server
+        .reply(
+            "GET /v1/health",
+            json!({"version":"0.1.1","worker_protocols":[4]}),
+        )
+        .await?;
+    let res = receive(&mut stdout, 2).await?;
+    let text = res
+        .pointer("/content/0/text")
+        .and_then(Value::as_str)
+        .ok_or("text")?;
+    let info: Value = serde_json::from_str(text)?;
+    assert_eq!(info.get("project_rule"), Some(&json!(1)));
+    assert_eq!(info.get("worker_protocols"), Some(&json!([4])));
+    assert!(info.get("compatibility_hint").is_none());
+    drop(child.stdin.take());
+    finish(child, 0).await?;
+    Ok(())
 }
