@@ -763,41 +763,57 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn stage_optix_cache_in_runs_off_executor_and_retains_tempdir_on_cancel()
+    #[test]
+    fn stage_optix_cache_in_runs_off_executor_and_retains_tempdir_on_cancel()
     -> Result<(), Box<dyn std::error::Error>> {
         let source_dir = tempfile::tempdir()?;
         let source = source_dir.path().join(OPTIX_CACHE_NAME);
         let payload = vec![0x5Au8; 256 * 1024];
         fs::write(&source, &payload)?;
 
-        let home = tempfile::tempdir()?;
-        let (staged_home, ()) = tokio::join!(
-            stage_optix_cache_in(source.clone(), home, None),
-            tokio::time::sleep(Duration::from_millis(1)),
-        );
-        let staged_home = staged_home?;
-        let dest = staged_home.path().join(OPTIX_CACHE_NAME);
-        assert_eq!(fs::metadata(&dest)?.permissions().mode() & 0o777, 0o600);
-        assert_eq!(fs::read(&dest)?, payload);
-        drop(staged_home);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()?;
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocker = runtime.spawn_blocking(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5))?;
 
         let cancel_home = tempfile::tempdir()?;
         let cancel_path = cancel_home.path().to_owned();
-        {
-            let mut staging = std::pin::pin!(stage_optix_cache_in(source, cancel_home, None));
-            tokio::select! {
-                biased;
-                _ = &mut staging => {}
-                () = std::future::ready(()) => {}
+        let home = tempfile::tempdir()?;
+
+        runtime.block_on(async {
+            let mut timer_won = false;
+            {
+                let mut staging =
+                    std::pin::pin!(stage_optix_cache_in(source.clone(), cancel_home, None));
+                tokio::select! {
+                    biased;
+                    _ = &mut staging => {}
+                    () = tokio::time::sleep(Duration::from_millis(10)) => {
+                        timer_won = true;
+                    }
+                }
             }
-        }
-        for _ in 0..200 {
-            if !cancel_path.exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+            assert!(timer_won);
+            assert!(cancel_path.exists());
+
+            release_tx.send(())?;
+            blocker.await?;
+
+            let staged_home = stage_optix_cache_in(source, home, None).await?;
+            let dest = staged_home.path().join(OPTIX_CACHE_NAME);
+            assert_eq!(fs::metadata(&dest)?.permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::read(&dest)?, payload);
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })?;
+
+        runtime.shutdown_timeout(Duration::from_secs(5));
         assert!(!cancel_path.exists());
         Ok(())
     }
