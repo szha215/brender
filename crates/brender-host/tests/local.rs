@@ -332,16 +332,23 @@ fn pause_file_validation_and_presence_reject_non_regular_files() -> Test {
     symlink(tmp.path().join("never_created"), &dangling)?;
     let dangling_slash = std::path::PathBuf::from(format!("{}/", dangling.display()));
     let dir_slash = std::path::PathBuf::from(format!("{}/", dir.display()));
+    let absent_dot =
+        std::path::PathBuf::from(format!("{}/.", tmp.path().join("missing").display()));
+    let flag_dot = std::path::PathBuf::from(format!("{}/.", absent.display()));
     let cur = tmp.path().join(".");
     let parent = tmp.path().join("..");
     for bad in [
         Path::new(""),
+        Path::new("."),
+        Path::new(".."),
         Path::new("/"),
         dir.as_path(),
         link.as_path(),
         dangling.as_path(),
         dangling_slash.as_path(),
         dir_slash.as_path(),
+        absent_dot.as_path(),
+        flag_dot.as_path(),
         cur.as_path(),
         parent.as_path(),
     ] {

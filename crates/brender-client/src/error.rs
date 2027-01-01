@@ -46,6 +46,7 @@ pub enum ConfigProblem {
 pub(crate) fn with_webp_hint(error: ClientError, requested_webp: bool) -> ClientError {
     match error {
         ClientError::Refused(mut answer) if requested_webp && answer.code == "invalid_request" => {
+            answer.message = redact_text(&answer.message);
             answer.message.push_str(
                 "\nIf this service lacks WebP support, choose png or jpg or run 'brender doctor'.",
             );

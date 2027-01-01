@@ -9,7 +9,7 @@ use std::{
         ffi::OsStrExt,
         fs::{DirBuilderExt, PermissionsExt},
     },
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 pub(crate) fn private_dir(path: &Path) -> io::Result<()> {
@@ -81,14 +81,15 @@ pub fn is_locally_paused(dir: &Path, pool: &PoolId) -> Result<bool> {
 }
 
 pub fn validate_pause_file(path: &Path) -> Result<PathBuf> {
-    if path.as_os_str().is_empty() {
+    let raw = path.as_os_str().as_bytes();
+    if raw.is_empty() {
         return Err("pause file path cannot be empty".into());
     }
-    if path.as_os_str().as_bytes().ends_with(b"/")
-        || matches!(
-            path.components().next_back(),
-            None | Some(Component::RootDir | Component::CurDir | Component::ParentDir)
-        )
+    if raw == b"."
+        || raw == b".."
+        || raw.ends_with(b"/")
+        || raw.ends_with(b"/.")
+        || raw.ends_with(b"/..")
     {
         return Err("pause file must be a regular file path, not a directory".into());
     }
