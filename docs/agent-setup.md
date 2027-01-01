@@ -188,9 +188,10 @@ client:
 | `save_session` | Persist a durable scene checkpoint and return its content-addressed SHA-256 |
 | `stop_session` | End the session and release the GPU |
 
-Both `start_session` and `session_status` (when given a `session_id`) end with
-a single-line compact JSON summary containing `session`, `pool`, `state`,
-`generation`, `worker_protocol`, timer/cost fields, and `commands_since_save`.
+Both `start_session` and `session_status` (when given a `session_id` without
+`command_id`) end with a single-line compact JSON summary containing `session`,
+`pool`, `state`, `generation`, `worker_protocol`, timer/cost fields, and
+`commands_since_save`.
 When `download_to` writes a preview or saved `.blend` on Unix, it persists the
 file atomically with mode `0600`; run `chmod` if another local process or user
 needs read access.

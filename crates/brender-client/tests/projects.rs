@@ -112,7 +112,7 @@ fn longest_prefix_wins_in_either_order_and_siblings_fall_back_to_global() -> Tes
 
 #[cfg(unix)]
 #[test]
-fn symlink_parent_nonexistent_leaf_matches_and_invalid_roots_are_rejected() -> Test {
+fn symlink_parent_nonexistent_leaf_normalizes_and_detects_duplicates_before_creation() -> Test {
     use std::os::unix::fs::symlink;
     let f = Fixture::new()?;
     let real_parent = f.root.path().join("real_parent");
@@ -120,17 +120,41 @@ fn symlink_parent_nonexistent_leaf_matches_and_invalid_roots_are_rejected() -> T
     fs::create_dir_all(&real_parent)?;
     symlink(&real_parent, &link_parent)?;
     let leaf_via_link = link_parent.join("future_ws");
-    f.write_toml(&format!(
+    let real_leaf = real_parent.join("future_ws");
+    let single_rule = format!(
         "api_url = 'https://global.example'\napi_key_file = 'global.key'\n\
         [[projects]]\ndir = '{}'\napi_key_file = 'studio_a.key'\ndefault_target = 'mac-1'\n",
         leaf_via_link.display()
+    );
+    f.write_toml(&single_rule)?;
+    let before = f.load_in(Some(&real_parent), &[])?;
+    assert_eq!(before.matched_project_rule, None);
+
+    f.write_toml(&format!(
+        "{single_rule}[[projects]]\ndir = '{}'\napi_key_file = 'nested.key'\n",
+        real_leaf.display()
     ))?;
-    let real_leaf = real_parent.join("future_ws");
+    assert!(matches!(
+        f.load_in(Some(&real_parent), &[]),
+        Err(ClientError::InvalidConfig(ConfigProblem::DuplicateProject))
+    ));
+
+    f.write_toml(&single_rule)?;
     fs::create_dir_all(&real_leaf)?;
     let matched = f.load_in(Some(&real_leaf), &[])?;
     assert_eq!(matched.matched_project_rule, Some(1));
     assert_eq!(matched.default_target.as_deref(), Some("mac-1"));
+    Ok(())
+}
 
+#[cfg(unix)]
+#[test]
+fn invalid_project_roots_are_rejected() -> Test {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new()?;
+    let real_parent = f.root.path().join("real_parent");
+    let real_leaf = real_parent.join("ws");
+    fs::create_dir_all(&real_leaf)?;
     let link_leaf = f.root.path().join("link_leaf");
     symlink(&real_leaf, &link_leaf)?;
     let reg_file = f.root.path().join("plain.txt");
@@ -316,7 +340,7 @@ fn env_overrides_enforce_origin_binding_and_clear_presets_on_explicit_pair() -> 
     )?;
     assert_eq!(
         same_origin_override.env_override_note.as_deref(),
-        Some("api_url overridden by env")
+        Some("api_url overridden")
     );
     assert!(matches!(
         f.load_in(Some(&other_ws), &[("BRENDER_API_KEY", &key('8'))]),
@@ -334,7 +358,7 @@ fn env_overrides_enforce_origin_binding_and_clear_presets_on_explicit_pair() -> 
     assert!(pair.targets.is_empty());
     assert_eq!(
         pair.env_override_note.as_deref(),
-        Some("api_url and api_key overridden by env")
+        Some("api_url and api_key overridden")
     );
     Ok(())
 }

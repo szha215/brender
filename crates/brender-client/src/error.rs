@@ -47,7 +47,7 @@ pub(crate) fn with_webp_hint(error: ClientError, requested_webp: bool) -> Client
     match error {
         ClientError::Refused(mut answer) if requested_webp && answer.code == "invalid_request" => {
             answer.message.push_str(
-                " If this service lacks WebP support, choose png or jpg or run 'brender doctor'.",
+                "\nIf this service lacks WebP support, choose png or jpg or run 'brender doctor'.",
             );
             ClientError::Refused(answer)
         }

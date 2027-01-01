@@ -803,3 +803,39 @@ async fn webp_outcome_unknown_after_transient_error_never_adds_hint() -> Test {
     assert!(matches!(res, Err(ClientError::OutcomeUnknown)));
     Ok(())
 }
+
+#[tokio::test]
+async fn webp_hint_survives_line_scoped_redaction_of_server_message() -> Test {
+    let server = Server::start().await?;
+    let api = server.api()?;
+    let sid = SESSION.parse()?;
+    let cmd: CommandRequest = serde_json::from_value(json!({
+        "command_id":"c3","generation":1,"kind":"run","code":"",
+        "preview":{"frames":[1],"render":{"format":"webp"}}
+    }))?;
+    let serve = async {
+        server
+            .accept(&format!(
+                "POST /v1/sessions/{SESSION}/commands?pictures=inline"
+            ))
+            .await?
+            .answer(
+                400,
+                json!({"code":"invalid_request","message":"bad format api_key=synthetic"}),
+            )
+            .await
+    };
+    let (res, wire) = tokio::join!(api.submit_command(&sid, &cmd, None), serve);
+    wire?;
+    let err = res.err().ok_or("expected error")?;
+    let rendered = brender_protocol::redact::redact_text(&err.to_string());
+    assert!(rendered.contains("[redacted]"), "{rendered}");
+    assert!(!rendered.contains("synthetic"), "{rendered}");
+    assert!(
+        rendered.contains(
+            "If this service lacks WebP support, choose png or jpg or run 'brender doctor'."
+        ),
+        "{rendered}"
+    );
+    Ok(())
+}

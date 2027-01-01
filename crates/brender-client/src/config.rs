@@ -108,8 +108,8 @@ impl EnvOverrides {
 
     fn note(&self) -> Option<String> {
         match (self.url.is_some(), self.has_key()) {
-            (true, true) => Some("api_url and api_key overridden by env".into()),
-            (true, false) => Some("api_url overridden by env".into()),
+            (true, true) => Some("api_url and api_key overridden".into()),
+            (true, false) => Some("api_url overridden".into()),
             (false, true) => Some("api_key overridden by env".into()),
             (false, false) => None,
         }

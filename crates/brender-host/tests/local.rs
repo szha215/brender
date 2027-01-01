@@ -328,8 +328,28 @@ fn pause_file_validation_and_presence_reject_non_regular_files() -> Test {
     fs::create_dir(&dir)?;
     let link = tmp.path().join("pause_link");
     symlink(&absent, &link)?;
-    for bad in [Path::new(""), Path::new("/"), dir.as_path(), link.as_path()] {
-        assert!(matches!(validate_pause_file(bad), Err(Error::Invalid(_))));
+    let dangling = tmp.path().join("dangling_link");
+    symlink(tmp.path().join("never_created"), &dangling)?;
+    let dangling_slash = std::path::PathBuf::from(format!("{}/", dangling.display()));
+    let dir_slash = std::path::PathBuf::from(format!("{}/", dir.display()));
+    let cur = tmp.path().join(".");
+    let parent = tmp.path().join("..");
+    for bad in [
+        Path::new(""),
+        Path::new("/"),
+        dir.as_path(),
+        link.as_path(),
+        dangling.as_path(),
+        dangling_slash.as_path(),
+        dir_slash.as_path(),
+        cur.as_path(),
+        parent.as_path(),
+    ] {
+        assert!(
+            matches!(validate_pause_file(bad), Err(Error::Invalid(_))),
+            "expected rejection for {}",
+            bad.display()
+        );
     }
     assert!(is_pause_file_present(&dir));
     assert!(is_pause_file_present(&link));

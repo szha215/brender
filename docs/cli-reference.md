@@ -280,8 +280,8 @@ draw = ["mac-1", "gcp/l4"]
 [[projects]]
 dir = "~/work/studio-a"
 api_key_file = "studio-a.key"
-default_target = "mac-1"
-targets = { mac-1 = "mac-1" }
+default_target = "local"
+targets = { local = "mac-1" }
 ```
 
 - `dir` must be an absolute path or `~/...` without `..`, symlinks at the

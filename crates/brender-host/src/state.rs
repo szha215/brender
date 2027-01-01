@@ -5,8 +5,11 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, DirBuilder, File, Permissions},
     io::{self, Write},
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
-    path::{Path, PathBuf},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, PermissionsExt},
+    },
+    path::{Component, Path, PathBuf},
 };
 
 pub(crate) fn private_dir(path: &Path) -> io::Result<()> {
@@ -80,6 +83,14 @@ pub fn is_locally_paused(dir: &Path, pool: &PoolId) -> Result<bool> {
 pub fn validate_pause_file(path: &Path) -> Result<PathBuf> {
     if path.as_os_str().is_empty() {
         return Err("pause file path cannot be empty".into());
+    }
+    if path.as_os_str().as_bytes().ends_with(b"/")
+        || matches!(
+            path.components().next_back(),
+            None | Some(Component::RootDir | Component::CurDir | Component::ParentDir)
+        )
+    {
+        return Err("pause file must be a regular file path, not a directory".into());
     }
     let abs = std::path::absolute(path)?;
     if abs.parent().is_none() {
